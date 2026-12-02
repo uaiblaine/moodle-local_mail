@@ -15,8 +15,9 @@
 #   - CONTRIBUTING.md SHIPS.
 # tests/ also SHIPS, per Moodle convention.
 #
-# Only English strings ship: translations reach sites through AMOS, so a
-# lang/pt_br added later stays out of the package (the plugins directory rule).
+# lang/ ships whole, lang/pt_br included: sites install from GitHub downloads and
+# release zips. The plugins directory's English-only package is built on request
+# with `mdl release-check --marketplace`, never by export-ignoring a language here.
 #
 # Verify with:  git check-attr export-ignore -- <path>
 # (a path marked "set" is excluded from the archive; "unspecified" ships).
@@ -34,7 +35,6 @@
 /.vscode               export-ignore
 /CLAUDE.md             export-ignore
 /docs                  export-ignore
-/lang/pt_br            export-ignore
 /mutations             export-ignore
 
 svelte/.gitignore      export-ignore

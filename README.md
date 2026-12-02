@@ -173,9 +173,10 @@ Version 2.0 of the project implemented by the "Recovery, Transformation and Resi
 ## Translations
 
 The English strings ship in the package. Translations are contributed through
-[AMOS](https://lang.moodle.org/) and reach sites as language packs, as the
-plugins directory requires; a translation directory added to this repository
-(`lang/pt_br`, for one) is left out of the release package.
+[AMOS](https://lang.moodle.org/) and reach sites as language packs; a
+translation directory added to this repository (`lang/pt_br`, for one) ships
+in its downloads and release zips too, but not in the package in the Moodle
+plugins directory, which carries English only.
 
 ## License
 
