@@ -15,6 +15,9 @@
 - **The app menu entry asks the same probe.** `output\mobile::init()`, which decides whether the
   Moodle app shows Mail in its menu, used the whole list for the same yes-or-no question; it now
   asks `course::exists_for_user()` too. What the app shows is unchanged.
+- Release zips and GitHub downloads now carry `lang/pt_br`, with every other language in the
+  repository: many sites install straight from GitHub. The package for the Moodle plugins
+  directory stays English-only and is built apart.
 
 ## [2.18.3] - 2026-10-29
 
