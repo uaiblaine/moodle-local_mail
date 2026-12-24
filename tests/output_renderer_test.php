@@ -253,13 +253,18 @@ final class output_renderer_test extends test\testcase {
     }
 
     public function test_notification_uses_the_recipient_locale(): void {
-        global $CFG, $SESSION;
+        global $CFG, $DB, $SESSION;
 
+        $this->install_language('xx', 'Correio de {$a}');
         $generator = self::getDataGenerator();
         $sender = $generator->create_user(['timezone' => 'America/Sao_Paulo', 'lang' => 'en']);
-        $recipient = $generator->create_user(['timezone' => 'Europe/Lisbon', 'lang' => 'xx']);
-        $local = $generator->create_user(['timezone' => '99', 'lang' => 'missing']);
-        $this->install_language('xx', 'Correio de {$a}');
+        $recipient = $generator->create_user(['timezone' => 'Europe/Lisbon']);
+        $local = $generator->create_user(['timezone' => '99']);
+        // The language of an account outlives the pack it was chosen from.
+        $DB->set_field('user', 'lang', 'xx', ['id' => $recipient->id]);
+        $DB->set_field('user', 'lang', 'missing', ['id' => $local->id]);
+        self::assertTrue(get_string_manager()->translation_exists('xx', false));
+        self::assertFalse(get_string_manager()->translation_exists('missing', false));
         $course = new course($generator->create_course());
         $data = message_data::new($course, new user($sender));
         $data->to = [new user($recipient), new user($local)];
