@@ -232,6 +232,60 @@ final class privacy_provider_test extends test\testcase {
         }
     }
 
+    /**
+     * The sender of a generated message never named its recipients, and Moodle may hide them from
+     * the sender: the graders of a submission.
+     */
+    public function test_export_of_generated_mail_does_not_name_the_recipients_to_its_sender(): void {
+        $generator = $this->getDataGenerator();
+        $course = new course($generator->create_course());
+        $context = $course->get_context();
+        $student = new user($generator->create_user());
+        $grader = new user($generator->create_user());
+        foreach ([$student, $grader] as $user) {
+            $generator->enrol_user($user->id, $course->id);
+        }
+        $create = function (string $subject, ?string $component) use ($course, $student, $grader): message {
+            $data = message_data::new($course, $student);
+            $data->to = [$grader];
+            $data->subject = $subject;
+            $data->component = $component;
+            $message = message::create($data);
+            $message->send(time());
+            return $message;
+        };
+        // As message_localmail leaves it, and as it was before the sender's copy was removed.
+        $withoutcopy = $create('Without copy', 'mod_assign');
+        $withoutcopy->set_deleted($student, message::DELETED_FOREVER);
+        $withcopy = $create('With copy', 'mod_assign');
+        // Written by the student, who removed their copy too.
+        $written = $create('Written', null);
+        $written->set_deleted($student, message::DELETED_FOREVER);
+
+        $export = function (user $user) use ($context): \core_privacy\local\request\content_writer {
+            writer::reset();
+            provider::export_user_data(
+                new approved_contextlist(\core_user::get_user($user->id), 'local_mail', [$context->id])
+            );
+            return writer::with_context($context);
+        };
+        $subcontext = fn(message $message) => [strings::get('pluginname'), strings::get('messages'), $message->id];
+
+        $writer = $export($student);
+        foreach ([$withoutcopy, $withcopy] as $message) {
+            $data = $writer->get_data($subcontext($message));
+            self::assertEquals($message->subject, $data->subject);
+            self::assertEquals($student->fullname(), $data->from);
+            self::assertObjectNotHasProperty('to', $data, $message->subject);
+            self::assertStringNotContainsString($grader->fullname(), json_encode($data), $message->subject);
+        }
+        // The controls: mail the student wrote, and the same notifications exported by their recipient.
+        self::assertEquals([$grader->fullname()], $writer->get_data($subcontext($written))->to);
+        $writer = $export($grader);
+        self::assertEquals([$grader->fullname()], $writer->get_data($subcontext($withoutcopy))->to);
+        self::assertEquals([$grader->fullname()], $writer->get_data($subcontext($withcopy))->to);
+    }
+
     public function test_export_user_preferences(): void {
         $this->setAdminUser();
 

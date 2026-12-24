@@ -233,7 +233,10 @@ class provider implements
                     'time' => transform::datetime($message->time),
                     'from' => $sender->fullname(),
                 ];
-                foreach ($message->recipients() as $recipient) {
+                // The sender of a generated message did not choose who got it, and Moodle may hide them
+                // from the sender: the graders of a submission. message_localmail leaves the sender no copy.
+                $hiderecipients = $message->component !== null && $user->id == $sender->id;
+                foreach ($hiderecipients ? [] : $message->recipients() as $recipient) {
                     $role = $message->role($recipient);
                     $rolename = message::role_names()[$role];
                     if ($role == message::ROLE_BCC && $user->id != $recipient->id && $user->id != $sender->id) {

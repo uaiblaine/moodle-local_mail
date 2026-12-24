@@ -130,7 +130,8 @@ All of it is covered by the Privacy API. A data request exports the user's
 labels, the two preferences and every message of the user in each course
 (subject, content, attachments, sender, recipients, references and the user's
 read, starred, deleted and label state; Bcc recipients only to the sender and
-to themselves). A deletion request removes the user's labels; in each course
+to themselves, and the recipients of a notification Moodle sent for the user
+not at all). A deletion request removes the user's labels; in each course
 it erases the subject, content and attachments of the messages the user sent,
 for every recipient, and removes the user from every other message: the rows
 of the messages they received, deleted ones included, and of other users'

@@ -78,6 +78,11 @@
 - A failure while the mail of a deleted user or course is removed no longer leaves a database
   transaction open, which silently discarded what the same process did afterwards. A draft whose
   course no longer exists is removed with its author instead of causing that failure.
+- **A data export does not name who was notified to the person a notification was sent for**, version
+  2026122400. A student's export listed the graders told of their submission, which an assignment
+  can hide and the mailbox no longer shows. Mail a person wrote still exports its recipients.
+- **Opening or saving a draft with no recipients yet reads no users.** It loaded everybody its
+  author may mail in the course, on every autosave.
 
 ## [2.18.3] - 2026-10-29
 

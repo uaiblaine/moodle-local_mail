@@ -2475,6 +2475,39 @@ final class external_test extends test\testcase {
         self::assertFalse($recipients[$u['studentb']->id]['isvalid']);
     }
 
+    public function test_get_message_searches_no_users_for_a_draft_without_recipients(): void {
+        global $DB;
+
+        ['course' => $course, 'users' => $u] = self::generate_groups_data();
+        self::setUser($u['studenta1']->id);
+        $data = message_data::new($course, $u['studenta1']);
+        $empty = message::create($data);
+        $data->to = [$u['tutora']];
+        $addressed = message::create($data);
+
+        // The searches of users among the queries that reading a draft runs.
+        $searches = function (message $draft) use ($DB): array {
+            ob_start();
+            $DB->set_debug(true);
+            try {
+                $result = external::get_message($draft->id);
+            } finally {
+                $DB->set_debug(false);
+                $output = ob_get_clean();
+            }
+            return [$result['recipients'], substr_count($output, 'WHERE id IN (SELECT DISTINCT u.id FROM ')];
+        };
+
+        // An empty list of IDs means everybody the author may mail, to a search.
+        self::assertSame([[], 0], $searches($empty));
+
+        // The control: a draft with a recipient searches for them.
+        [$recipients, $count] = $searches($addressed);
+        self::assertEquals([$u['tutora']->id], array_column($recipients, 'id'));
+        self::assertTrue($recipients[0]['isvalid']);
+        self::assertGreaterThan(0, $count);
+    }
+
     public function test_send_message(): void {
         $renderer = \local_mail\output\renderer::get_instance();
 
