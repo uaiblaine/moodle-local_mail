@@ -623,6 +623,15 @@ export async function createStore(data: InitialData) {
     };
 
     const setError = async (error?: ServiceError) => {
+        if (error?.errorcode == 'errormessagenotfound' && state.message?.draft) {
+            // The draft was sent or deleted in another session. Its changes cannot be saved any
+            // more, and keeping them would make every later request fail with the same error.
+            window.clearTimeout(draftTimeoutId);
+            draftTimeoutId = 0;
+            patch({ message: undefined, draftData: undefined });
+            await navigateToList(true);
+            error = { message: state.strings.errordraftgone };
+        }
         patch({ loading: state.loading && !error, error });
     };
 

@@ -492,5 +492,23 @@ function xmldb_local_mail_upgrade($oldversion) {
         upgrade_plugin_savepoint(true, 2026081302, 'local', 'mail');
     }
 
+    /*
+     * Let go of the messages sent by accounts deleted before their deletion did it.
+     *
+     * The sender's row (role 1) of a sent message still held it, so the retention policy never
+     * purged the message, even once every recipient had removed it. A row whose content was
+     * erased (deleted = 3) stays as it is.
+     */
+
+    if ($oldversion < 2026122300) {
+        $sql = 'UPDATE {local_mail_message_users}
+                   SET deleted = 2, unread = 0, starred = 0
+                 WHERE role = 1 AND draft = 0 AND deleted < 2
+                       AND userid IN (SELECT id FROM {user} WHERE deleted = 1)';
+        $DB->execute($sql);
+
+        upgrade_plugin_savepoint(true, 2026122300, 'local', 'mail');
+    }
+
     return true;
 }

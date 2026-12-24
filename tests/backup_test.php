@@ -491,9 +491,16 @@ final class backup_test extends test\testcase {
      *
      * @param string $backupid The unique identifier of the backup.
      * @param bool $userdata Include user data.
+     * @param int $courseid Course to restore over, or 0 to restore to a new one.
+     * @param int $target Target of the restore, a backup TARGET_* constant.
      * @return int The new course id.
      */
-    private static function restore_course(string $backupid, bool $userdata) {
+    private static function restore_course(
+        string $backupid,
+        bool $userdata,
+        int $courseid = 0,
+        int $target = \backup::TARGET_NEW_COURSE
+    ) {
         global $DB, $USER;
 
         static $coursenumber = 0;
@@ -503,17 +510,22 @@ final class backup_test extends test\testcase {
         $shortname = "Restored $coursenumber";
         $categoryid = $DB->get_field_select('course_categories', "MIN(id)", "parent=0");
 
-        $newcourseid = \restore_dbops::create_new_course($fullname, $shortname, $categoryid);
+        $newcourseid = $courseid ?: \restore_dbops::create_new_course($fullname, $shortname, $categoryid);
         $rc = new \restore_controller(
             $backupid,
             $newcourseid,
             \backup::INTERACTIVE_NO,
             \backup::MODE_GENERAL,
             $USER->id,
-            \backup::TARGET_NEW_COURSE
+            $target
         );
         $rc->get_plan()->get_setting('users')->set_status(\backup_setting::NOT_LOCKED);
         $rc->get_plan()->get_setting('users')->set_value($userdata);
+
+        if ($target != \backup::TARGET_NEW_COURSE) {
+            // The mail is in the file of the course, which core reads over an existing one only then.
+            $rc->get_plan()->get_setting('overwrite_conf')->set_value(true);
+        }
 
         self::assertTrue($rc->execute_precheck());
 
@@ -524,5 +536,67 @@ final class backup_test extends test\testcase {
         $rc->destroy();
 
         return $newcourseid;
+    }
+
+    public function test_restore_over_its_own_course(): void {
+        global $DB;
+
+        set_config('enablebackup', 1, 'local_mail');
+        self::setAdminUser();
+
+        foreach ([\backup::TARGET_EXISTING_DELETING, \backup::TARGET_EXISTING_ADDING] as $target) {
+            $generator = self::getDataGenerator();
+            $user1 = new user($generator->create_user());
+            $user2 = new user($generator->create_user());
+            $course = new course($generator->create_course());
+            $generator->enrol_user($user1->id, $course->id);
+            $generator->enrol_user($user2->id, $course->id);
+            $label = label::create($user2, 'Label');
+            $messages = [];
+            foreach (['kept', 'erased', 'purged'] as $name) {
+                $data = message_data::new($course, $user1);
+                $data->to = [$user2];
+                $data->subject = $name;
+                $data->content = 'Content';
+                self::create_draft_file($data->draftitemid, "$name.txt", $name);
+                $messages[$name] = message::create($data);
+                $messages[$name]->send(time());
+            }
+            $messages['kept']->set_labels($user2, [$label]);
+            $reply = message::create(message_data::reply($messages['kept'], $user2, false));
+            $backupid = self::backup_course($course->id, true);
+
+            // Since the backup: read, erased by its sender, and gone altogether.
+            $messages['kept']->set_unread($user2, false);
+            $messages['erased']->set_deleted($user1, message::DELETED_CONTENT);
+            message::purge([$messages['purged']->id]);
+
+            self::restore_course($backupid, true, $course->id, $target);
+
+            // The messages the course holds are not doubled, with anything that hangs from them.
+            $records = $DB->get_records('local_mail_messages', ['courseid' => $course->id], 'id');
+            self::assertCount(4, $records, $target);
+            self::assert_record_count(8, 'message_users', ['courseid' => $course->id]);
+            self::assert_record_count(1, 'message_labels', ['courseid' => $course->id]);
+            self::assert_record_count(1, 'message_refs', ['messageid' => $reply->id]);
+
+            // The one still there keeps its state and has its attachment.
+            $kept = message::get($messages['kept']->id);
+            self::assertFalse($kept->unread($user2));
+            self::assertSame(1, $kept->attachments);
+            self::assert_attachments(['kept.txt' => 'kept'], $kept);
+
+            // An erasure is not undone.
+            $erased = message::get($messages['erased']->id);
+            self::assertSame(0, $erased->attachments);
+            self::assert_attachments([], $erased);
+
+            // The control: a message the course no longer holds comes from the backup.
+            $restored = message::get(array_key_last($records));
+            self::assertGreaterThan($reply->id, $restored->id);
+            self::assertEquals('purged', $restored->subject);
+            self::assertSame(1, $restored->attachments);
+            self::assert_attachments(['purged.txt' => 'purged'], $restored);
+        }
     }
 }

@@ -179,9 +179,16 @@ final class lib_test extends test\testcase {
         self::assertStringNotContainsString('local-mail-navbar-count', $result);
         self::assertStringNotContainsString('local_mail_navbar_data', $result);
         self::assertStringNotContainsString('src/navigation.ts', $result);
+        // The mailbox shows its own counts and drops the one other pages keep.
+        $calls = $this->navbar_calls();
+        self::assertStringContainsString("amd.forget($user1->id)", $calls);
+        self::assertStringNotContainsString('amd.init(', $calls);
 
         // Course page.
 
+        $PAGE = new \moodle_page();
+        $PAGE->set_course(get_course($course1->id));
+        $output = new \core_renderer($PAGE, RENDERER_TARGET_GENERAL);
         $PAGE->set_url(new \moodle_url('/course/view.php', ['id' => $course1->id]));
         self::setUser($user1->id);
 
@@ -195,7 +202,10 @@ final class lib_test extends test\testcase {
         self::assertStringNotContainsString('local_mail_navbar_data', $result);
         self::assertStringNotContainsString('src/navigation.ts', $result);
         self::assertStringNotContainsString('<script>', $result);
-        self::assertStringContainsString('local_mail/navbar', $PAGE->requires->get_end_code());
+        // The count is kept under the id of the user, as the storage outlives a login.
+        $calls = $this->navbar_calls();
+        self::assertStringContainsString("amd.init($user1->id)", $calls);
+        self::assertStringNotContainsString('amd.forget(', $calls);
 
         // User has no courses.
 
@@ -221,5 +231,19 @@ final class lib_test extends test\testcase {
         $result = local_mail_render_navbar_output($output);
 
         self::assertEquals('', $result);
+    }
+
+    /**
+     * Returns the calls of the current page to the module of the navbar.
+     *
+     * @return string JavaScript code.
+     */
+    private function navbar_calls(): string {
+        global $PAGE;
+
+        $property = new \ReflectionProperty($PAGE->requires, 'amdjscode');
+        $calls = array_filter($property->getValue($PAGE->requires), fn($code) => str_contains($code, 'local_mail/navbar'));
+
+        return implode("\n", $calls);
     }
 }

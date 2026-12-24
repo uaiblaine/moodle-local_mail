@@ -251,4 +251,63 @@ final class output_renderer_test extends test\testcase {
         // Quotes inside a value are escaped too; the ones around keys and values are JSON's own.
         self::assertStringContainsString('alert(\\u0022x\\u0022)', $matches[1]);
     }
+
+    public function test_notification_uses_the_recipient_locale(): void {
+        global $CFG, $SESSION;
+
+        $generator = self::getDataGenerator();
+        $sender = $generator->create_user(['timezone' => 'America/Sao_Paulo', 'lang' => 'en']);
+        $recipient = $generator->create_user(['timezone' => 'Europe/Lisbon', 'lang' => 'xx']);
+        $local = $generator->create_user(['timezone' => '99', 'lang' => 'missing']);
+        $this->install_language('xx', 'Correio de {$a}');
+        $course = new course($generator->create_course());
+        $data = message_data::new($course, new user($sender));
+        $data->to = [new user($recipient), new user($local)];
+        $data->subject = 'Subject';
+        $message = message::create($data);
+        // Three hours apart in July.
+        $time = make_timestamp(2026, 7, 10, 10, 0, 0, 'America/Sao_Paulo');
+        $message->send($time);
+        self::setUser($sender);
+        $renderer = \local_mail\output\renderer::get_instance();
+        $date = fn(string $timezone): string => userdate($time, get_string('strftimedatetime', 'langconfig'), $timezone);
+        self::assertNotEquals($date('Europe/Lisbon'), $date('America/Sao_Paulo'));
+
+        $notification = $renderer->notification($message, new user($recipient));
+
+        self::assertStringContainsString($date('Europe/Lisbon'), $notification->fullmessage);
+        self::assertStringContainsString($date('Europe/Lisbon'), $notification->fullmessagehtml);
+        self::assertStringNotContainsString($date('America/Sao_Paulo'), $notification->fullmessage);
+        self::assertStringStartsWith('Correio de ', $notification->subject);
+        // The language of the sender's request is back.
+        self::assertTrue(empty($SESSION->forcelang));
+        self::assertEquals('en', current_language());
+
+        // The time zone of the server and the default language, for a recipient with neither of
+        // their own, and the control for the subject.
+        $notification = $renderer->notification($message, new user($local));
+        self::assertStringContainsString($date($CFG->timezone), $notification->fullmessage);
+        self::assertStringStartsNotWith('Correio de ', $notification->subject);
+
+        // What a caller that notifies many has already read is used as it is.
+        $locales = \local_mail\output\renderer::recipient_locales([$recipient->id, $local->id]);
+        self::assertEqualsCanonicalizing([$recipient->id, $local->id], array_keys($locales));
+        $notification = $renderer->notification($message, new user($local), $locales[$recipient->id]);
+        self::assertStringContainsString($date('Europe/Lisbon'), $notification->fullmessage);
+    }
+
+    /**
+     * Installs a language pack that translates the subject of the notifications.
+     *
+     * @param string $lang Code of the language.
+     * @param string $subject Text of the string notificationsubject.
+     */
+    private function install_language(string $lang, string $subject): void {
+        global $CFG;
+
+        $directory = make_writable_directory("$CFG->langotherroot/$lang");
+        file_put_contents("$directory/langconfig.php", "<?php\n\$string['thislanguage'] = 'Test';\n");
+        file_put_contents("$directory/local_mail.php", "<?php\n\$string['notificationsubject'] = '$subject';\n");
+        get_string_manager()->reset_caches();
+    }
 }

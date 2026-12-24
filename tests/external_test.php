@@ -1855,7 +1855,7 @@ final class external_test extends test\testcase {
                 $query['include'] = $search->include;
             }
 
-            if (!$search->user->can_view_group($search->course, $search->groupid)) {
+            if ($search->groupid && !$search->user->can_view_group($search->course, $search->groupid)) {
                 // Invalid group.
                 try {
                     external::search_users($query);
@@ -1864,6 +1864,11 @@ final class external_test extends test\testcase {
                     self::assertEquals('errorgroupnotfound', $e->errorcode);
                 }
                 continue;
+            }
+
+            if ($search->roleid && !isset($search->course->get_viewable_roles($search->user)[$search->roleid])) {
+                // The filter does not answer for a role the user cannot view.
+                $users = [];
             }
 
             // No offset or limit.
@@ -2649,5 +2654,243 @@ final class external_test extends test\testcase {
                 }
             }
         }
+    }
+
+    public function test_search_users_without_a_group(): void {
+        ['course' => $course, 'groups' => $groups, 'users' => $u] = self::generate_groups_data();
+        $names = fn(array $result): array => array_column($result, 'id');
+
+        // Under separate groups, a student in no group reaches whoever sees every group.
+        self::setUser($u['studentnone']->id);
+        self::assertSame([], external::get_groups($course->id));
+        self::assertEquals([$u['teacher']->id], $names(external::search_users(['courseid' => $course->id])));
+        self::assertSame([], external::search_users(['courseid' => $course->id, 'fullname' => $u['studentb']->lastname]));
+
+        // A group that is not theirs is still refused.
+        try {
+            external::search_users(['courseid' => $course->id, 'groupid' => $groups['a']->id]);
+            self::fail('No exception for a group of somebody else');
+        } catch (exception $e) {
+            self::assertEquals('errorgroupnotfound', $e->errorcode);
+        }
+
+        // The control: with a group, its members are found too.
+        self::setUser($u['studentb']->id);
+        self::assertEqualsCanonicalizing(
+            [$u['tutorb']->id, $u['teacher']->id],
+            $names(external::search_users(['courseid' => $course->id])),
+        );
+    }
+
+    public function test_search_users_keeps_a_hidden_membership_hidden(): void {
+        foreach ([VISIBLEGROUPS, SEPARATEGROUPS] as $groupmode) {
+            ['course' => $course, 'users' => $u] = self::generate_groups_data($groupmode);
+            $generator = self::getDataGenerator();
+            $group = $generator->create_group(['courseid' => $course->id, 'visibility' => GROUPS_VISIBILITY_OWN]);
+            foreach (['studentb', 'studentnone'] as $name) {
+                $generator->create_group_member(['userid' => $u[$name]->id, 'groupid' => $group->id]);
+            }
+            $query = ['courseid' => $course->id, 'groupid' => $group->id];
+
+            // Core shows the group to its member, and nobody in it.
+            self::setUser($u['studentnone']->id);
+            self::assertArrayHasKey($group->id, groups_get_all_groups($course->id, $u['studentnone']->id));
+            self::assertNotContains((int) $group->id, array_column(external::get_groups($course->id), 'id'));
+            try {
+                external::search_users($query);
+                self::fail('No exception');
+            } catch (exception $e) {
+                self::assertEquals('errorgroupnotfound', $e->errorcode);
+            }
+
+            // The control: a teacher, who can view hidden groups.
+            self::setUser($u['teacher']->id);
+            self::assertContains((int) $group->id, array_column(external::get_groups($course->id), 'id'));
+            self::assertEqualsCanonicalizing(
+                [$u['studentb']->id, $u['studentnone']->id],
+                array_column(external::search_users($query), 'id'),
+            );
+        }
+
+        // Under separate groups, naming the members does not make the list tell either.
+        self::setUser($u['studentnone']->id);
+        $query = ['courseid' => $course->id, 'include' => [$u['studentb']->id, $u['teacher']->id]];
+        self::assertEquals([$u['teacher']->id], array_column(external::search_users($query), 'id'));
+    }
+
+    public function test_search_users_ignores_a_role_the_user_cannot_view(): void {
+        global $DB;
+
+        ['course' => $course, 'users' => $u] = self::generate_groups_data(NOGROUPS);
+        $manager = self::getDataGenerator()->create_user();
+        self::getDataGenerator()->enrol_user($manager->id, $course->id, 'student');
+        $roleids = $DB->get_records_menu('role', [], '', 'shortname, id');
+        role_assign($roleids['manager'], $manager->id, \context_system::instance());
+        $find = fn(string $role): array => array_column(
+            external::search_users(['courseid' => $course->id, 'roleid' => $roleids[$role]]),
+            'id'
+        );
+
+        self::setUser($u['studenta1']->id);
+        self::assertNotContains((int) $roleids['manager'], array_column(external::get_roles($course->id), 'id'));
+        self::assertSame([], $find('manager'));
+        // The controls: a role the student views, and a viewer of the manager role.
+        self::assertContains((int) $manager->id, $find('student'));
+        self::setAdminUser();
+        self::getDataGenerator()->enrol_user(get_admin()->id, $course->id, 'student');
+        course::cache()->purge();
+        self::assertEquals([$manager->id], $find('manager'));
+    }
+
+    public function test_search_messages_withholds_draft_recipients_the_sender_cannot_mail(): void {
+        global $DB;
+
+        ['course' => $course, 'users' => $u] = self::generate_groups_data();
+        $DB->update_record('user', ['id' => $u['studentb']->id, 'firstname' => 'Ysolde', 'lastname' => 'Quarrington']);
+        $DB->update_record('user', ['id' => $u['tutora']->id, 'firstname' => 'Edwina', 'lastname' => 'Marchbanks']);
+        $u['studentb'] = user::get($u['studentb']->id);
+        $u['tutora'] = user::get($u['tutora']->id);
+        self::setUser($u['studenta1']->id);
+        $data = message_data::new($course, $u['studenta1']);
+        $data->to = [$u['tutora'], $u['studentb']];
+        $data->subject = 'Subject';
+        $draft = message::create($data);
+        $sent = message::create($data);
+        $sent->send(time());
+
+        $result = external::search_messages(['draft' => true]);
+
+        external::validate_parameters(external::search_messages_returns(), $result);
+        self::assertEquals([$draft->id], array_column($result, 'id'));
+        $recipients = array_column($result[0]['recipients'], null, 'id');
+        self::assertEquals($u['tutora']->fullname(), $recipients[$u['tutora']->id]['fullname']);
+        self::assertEquals([
+            'type' => 'to',
+            'id' => $u['studentb']->id,
+            'firstname' => '',
+            'lastname' => '',
+            'fullname' => get_string('unavailablerecipient', 'local_mail'),
+            'pictureurl' => '',
+            'profileurl' => '',
+            'sortorder' => sprintf("1\n\n\n%010d", $u['studentb']->id),
+        ], $recipients[$u['studentb']->id]);
+        self::assertStringNotContainsString('Quarrington', json_encode($result));
+        self::assertStringNotContainsString('Ysolde', json_encode($result));
+
+        // A sent message still names who received it.
+        $result = external::search_messages(['draft' => false]);
+        self::assertStringContainsString('Quarrington', json_encode($result));
+
+        // Neither does a search by the withheld name find the draft; the other name does.
+        foreach (['content', 'recipientname'] as $field) {
+            $find = fn(string $name): array => array_column(external::search_messages([$field => $name]), 'id');
+            self::assertEquals([$sent->id], $find('Quarrington'), $field);
+            self::assertEqualsCanonicalizing([$draft->id, $sent->id], $find('Marchbanks'), $field);
+        }
+    }
+
+    /**
+     * Makes another session act between the moment a request asks for the lock of a draft and the
+     * moment it gets it.
+     *
+     * @param callable $action What the other session does, called once.
+     */
+    private function interleave(callable $action): void {
+        global $CFG;
+
+        $CFG->lock_factory = test\interleaving_lock_factory::class;
+        test\interleaving_lock_factory::$action = $action;
+    }
+
+    public function test_a_draft_sent_by_another_session_is_not_rewritten(): void {
+        global $DB;
+
+        ['course' => $course, 'users' => $u] = self::generate_groups_data();
+        self::setUser($u['studenta1']->id);
+        $calls = [
+            'update' => fn(int $id) => external::update_message($id, [
+                'courseid' => $course->id,
+                'to' => [$u['teacher']->id],
+                'subject' => 'Older text',
+                'content' => 'Older content',
+                'format' => FORMAT_HTML,
+                'draftitemid' => file_get_unused_draft_itemid(),
+            ]),
+            'send' => fn(int $id) => external::send_message($id),
+        ];
+
+        foreach ($calls as $name => $call) {
+            $data = message_data::new($course, $u['studenta1']);
+            $data->to = [$u['tutora']];
+            $data->subject = 'Sent text';
+            $draft = message::create($data);
+            $this->interleave(fn() => message::get($draft->id)->send(1000));
+
+            $sink = $this->redirectMessages();
+            try {
+                $call($draft->id);
+                self::fail("No exception from: $name");
+            } catch (exception $e) {
+                self::assertEquals('errormessagenotfound', $e->errorcode, $name);
+            }
+            self::assertCount(0, $sink->get_messages(), $name);
+            $sink->close();
+
+            $message = message::get($draft->id);
+            self::assertFalse($message->draft, $name);
+            self::assertEquals(1000, $message->time, $name);
+            self::assertEquals('Sent text', $message->subject, $name);
+            self::assertEquals([$u['tutora']->id], array_column($message->recipients(), 'id'), $name);
+
+            // The control: nobody sends it in the meantime.
+            $draft = message::create($data);
+            $this->interleave(fn() => null);
+            $call($draft->id);
+            self::assertEquals($name == 'send' ? 'Sent text' : 'Older text', message::get($draft->id)->subject);
+        }
+    }
+
+    public function test_deleting_a_draft_sent_by_another_session_keeps_the_message(): void {
+        ['course' => $course, 'users' => $u] = self::generate_groups_data();
+        self::setUser($u['studenta1']->id);
+        $calls = [
+            'set_deleted' => fn(int $id) => external::set_deleted($id, message::DELETED_FOREVER),
+            'empty_trash' => fn(int $id) => external::empty_trash(),
+        ];
+
+        foreach ($calls as $name => $call) {
+            foreach (['sent' => true, 'control' => false] as $case => $issent) {
+                $data = message_data::new($course, $u['studenta1']);
+                $data->to = [$u['tutora']];
+                $data->subject = 'Subject';
+                $draft = message::create($data);
+                $draft->set_deleted($u['studenta1'], message::DELETED);
+                $this->interleave(fn() => $issent ? message::get($draft->id)->send(time()) : null);
+
+                $call($draft->id);
+
+                self::assert_record_count($issent ? 1 : 0, 'messages', ['id' => $draft->id]);
+                if ($issent) {
+                    // Only the author let go of it, as with any other sent message.
+                    $message = message::get($draft->id);
+                    self::assertEquals(message::DELETED_FOREVER, $message->deleted($u['studenta1']), $name);
+                    self::assertEquals(message::NOT_DELETED, $message->deleted($u['tutora']), $name);
+                }
+            }
+        }
+
+        // A draft another session deleted first ends the same way, and the rest of the trash goes.
+        $data->subject = 'Subject';
+        $first = message::create($data);
+        $second = message::create($data);
+        foreach ([$first, $second] as $draft) {
+            $draft->set_deleted($u['studenta1'], message::DELETED);
+        }
+        $this->interleave(function () use ($first, $second): void {
+            message::purge([$first->id]);
+        });
+        external::empty_trash();
+        self::assert_record_count(0, 'messages', ['id' => $first->id]);
+        self::assert_record_count(0, 'messages', ['id' => $second->id]);
     }
 }

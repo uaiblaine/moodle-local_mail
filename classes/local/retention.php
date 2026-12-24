@@ -174,19 +174,42 @@ class retention {
      *
      * @param int $afterid Return messages after this id only.
      * @param int $limit Maximum number of messages to return.
+     * @param ?int[] $among Ids of the messages to choose from, or null for every message.
      * @return int[] Message ids.
      */
-    public function purgeable(int $afterid = 0, int $limit = 100): array {
+    public function purgeable(int $afterid = 0, int $limit = 100, ?array $among = null): array {
         global $DB;
 
-        if (!$this->stage_enabled(self::STAGE_PURGE)) {
+        if (!$this->stage_enabled(self::STAGE_PURGE) || $among === []) {
             return [];
         }
 
         [$sql, $params] = $this->select_purgeable($afterid);
+        if ($among !== null) {
+            [$amongsql, $amongparams] = $DB->get_in_or_equal($among, SQL_PARAMS_NAMED, 'among');
+            $sql .= " AND m.id $amongsql";
+            $params += $amongparams;
+        }
         $records = $DB->get_records_sql('SELECT m.id ' . $sql . ' ORDER BY m.id', $params, 0, $limit);
 
         return array_map('intval', array_keys($records));
+    }
+
+    /**
+     * Returns the messages that the given ones answer or forward.
+     *
+     * They are the only messages that purging the given ones can make purgeable.
+     *
+     * @param int[] $ids Message ids.
+     * @return int[] Message ids.
+     */
+    public function references(array $ids): array {
+        global $DB;
+
+        [$sql, $params] = $DB->get_in_or_equal($ids);
+        $references = $DB->get_fieldset_select('local_mail_message_refs', 'DISTINCT reference', "messageid $sql", $params);
+
+        return array_map('intval', $references);
     }
 
     /**
@@ -248,6 +271,29 @@ class retention {
     }
 
     /**
+     * Returns whether a stage still applies to a row.
+     *
+     * A sweep acts on a batch one row at a time, and the owner of a row can restore, star, label
+     * or answer the message in the meantime. Asking the whole selection again, rather than the
+     * columns that may have changed, keeps every exemption in one place.
+     *
+     * @param string $stage One of the STAGE_* constants, except STAGE_PURGE.
+     * @param int $id Id of a row of local_mail_message_users.
+     * @return bool
+     */
+    public function applies(string $stage, int $id): bool {
+        global $DB;
+
+        if (!$this->stage_enabled($stage)) {
+            return false;
+        }
+
+        [$sql, $params] = $this->select($stage);
+
+        return $DB->record_exists_sql('SELECT i.id ' . $sql . ' AND i.id = :id', $params + ['id' => $id]);
+    }
+
+    /**
      * Builds the FROM and WHERE of a stage.
      *
      * @param string $stage One of the STAGE_* constants.
@@ -276,6 +322,8 @@ class retention {
             $where[] = 'i.category = :category';
             $where[] = 'i.deleted = :notdeleted';
             $where[] = 'i.time < :cutoff';
+            // Taken back out of the trash by its owner, see message::set_deleted().
+            $where[] = 'i.timedeleted = 0';
             $params['category'] = message::CATEGORY_UPDATES;
             $params['notdeleted'] = message::NOT_DELETED;
         } else {

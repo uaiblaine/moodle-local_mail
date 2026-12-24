@@ -246,7 +246,7 @@ class message_search {
      * @return array Array with: FROM fragment, WHERE fragment, ORDER fragment and array of parameters.
      */
     private function get_base_sql(bool $countperlabel = false) {
-        global $CFG, $DB;
+        global $DB;
 
         assert(!$this->label || $this->label->userid == $this->user->id);
 
@@ -295,7 +295,11 @@ class message_search {
         $selects[] = '(i.draft = 0 OR i.role = :rolefrom)';
         $params['rolefrom'] = message::ROLE_FROM;
 
-        if ($this->content != '' || $this->withfilesonly || $categoryviajoin) {
+        $content = self::clean_text($this->content);
+        $sendername = self::clean_text($this->sendername);
+        $recipientname = self::clean_text($this->recipientname);
+
+        if ($content != '' || $this->withfilesonly || $categoryviajoin) {
             $fromsql .= ' JOIN {local_mail_messages} m ON m.id = i.messageid';
         }
 
@@ -303,53 +307,41 @@ class message_search {
             $selects[] = $this->category == message::CATEGORY_UPDATES ? 'm.component IS NOT NULL' : 'm.component IS NULL';
         }
 
-        if ($this->content != '') {
-            $fullnamefield = $DB->sql_fullname('u.firstname', 'u.lastname');
-            $usersql = "SELECT mu.messageid FROM {local_mail_message_users} mu"
-                . " JOIN {user} u ON u.id = mu.userid"
-                . " WHERE u.id <> :contentguestid AND u.deleted = 0 AND u.confirmed = 1"
-                . " AND mu.role IN (:contentrolefrom, :contentroleto, :contentrolecc)"
-                . " AND " . $DB->sql_like($fullnamefield, ':contentfullname', false, false);
-            $subjectsql = $DB->sql_like('m.normalizedsubject', ':contentsubject', false, false);
-            $contentsql = $DB->sql_like('m.normalizedcontent', ':contentcontent', false, false);
-            $selects[] = "(($subjectsql) OR ($contentsql) OR i.messageid IN ($usersql))";
-            $pattern = '%' . $DB->sql_like_escape(message::normalize_text($this->content, FORMAT_PLAIN)) . '%';
-            $params['contentguestid'] = $CFG->siteguest;
-            $params['contentfullname'] = $pattern;
-            $params['contentrolefrom'] = message::ROLE_FROM;
-            $params['contentroleto'] = message::ROLE_TO;
-            $params['contentrolecc'] = message::ROLE_CC;
-            $params['contentsubject'] = $pattern;
-            $params['contentcontent'] = $pattern;
+        if ($content != '') {
+            $contentselects = [];
+            // The columns are normalized, so the text is too. Nothing is left of one made only of
+            // punctuation, which can still match a name.
+            $normalized = message::normalize_text($content, FORMAT_PLAIN);
+            if ($normalized != '') {
+                $contentselects[] = $DB->sql_like('m.normalizedsubject', ':contentsubject', false, false);
+                $contentselects[] = $DB->sql_like('m.normalizedcontent', ':contentcontent', false, false);
+                $params['contentsubject'] = '%' . $DB->sql_like_escape($normalized) . '%';
+                $params['contentcontent'] = $params['contentsubject'];
+            }
+            /*
+             * Tied to the row of the listing, so that it is answered from the participants of each
+             * message of the user. A list of matching messages would be built for the whole site,
+             * as the database cannot turn it into a join inside this OR.
+             */
+            $roles = [message::ROLE_FROM, message::ROLE_TO, message::ROLE_CC];
+            [$usersql, $userparams] = $this->participants_sql('content', $roles, $content, $conditions['courseid']);
+            $contentselects[] = "EXISTS (SELECT 1 $usersql AND mu.messageid = i.messageid)";
+            $params = array_merge($params, $userparams);
+            $selects[] = '((' . implode(') OR (', $contentselects) . '))';
         }
 
-        if ($this->sendername != '') {
-            $fullnamefield = $DB->sql_fullname('u.firstname', 'u.lastname');
-            $usersql = "SELECT mu.messageid FROM {local_mail_message_users} mu"
-                . " JOIN {user} u ON u.id = mu.userid"
-                . " WHERE u.id <> :sendernameguestid AND u.deleted = 0 AND u.confirmed = 1"
-                . " AND mu.role = :sendernamerolefrom"
-                . " AND " . $DB->sql_like($fullnamefield, ':sendernamefullname', false, false);
-            $selects[] = "i.messageid IN ($usersql)";
-            $pattern = '%' . $DB->sql_like_escape(message::normalize_text($this->sendername, FORMAT_PLAIN)) . '%';
-            $params['sendernameguestid'] = $CFG->siteguest;
-            $params['sendernamefullname'] = $pattern;
-            $params['sendernamerolefrom'] = message::ROLE_FROM;
+        if ($sendername != '') {
+            $roles = [message::ROLE_FROM];
+            [$usersql, $userparams] = $this->participants_sql('sendername', $roles, $sendername, $conditions['courseid']);
+            $selects[] = "i.messageid IN (SELECT mu.messageid $usersql)";
+            $params = array_merge($params, $userparams);
         }
 
-        if ($this->recipientname != '') {
-            $fullnamefield = $DB->sql_fullname('u.firstname', 'u.lastname');
-            $usersql = "SELECT mu.messageid FROM {local_mail_message_users} mu"
-                . " JOIN {user} u ON u.id = mu.userid"
-                . " WHERE u.id <> :recipientnameguestid AND u.deleted = 0 AND u.confirmed = 1"
-                . " AND mu.role IN (:recipientnameroleto, :recipientnamerolecc)"
-                . " AND " . $DB->sql_like($fullnamefield, ':recipientnamefullname', false, false);
-            $selects[] = "i.messageid IN ($usersql)";
-            $pattern = '%' . $DB->sql_like_escape(message::normalize_text($this->recipientname, FORMAT_PLAIN)) . '%';
-            $params['recipientnameguestid'] = $CFG->siteguest;
-            $params['recipientnamefullname'] = $pattern;
-            $params['recipientnameroleto'] = message::ROLE_TO;
-            $params['recipientnamerolecc'] = message::ROLE_CC;
+        if ($recipientname != '') {
+            $roles = [message::ROLE_TO, message::ROLE_CC];
+            [$usersql, $userparams] = $this->participants_sql('recipientname', $roles, $recipientname, $conditions['courseid']);
+            $selects[] = "i.messageid IN (SELECT mu.messageid $usersql)";
+            $params = array_merge($params, $userparams);
         }
 
         if ($this->withfilesonly) {
@@ -400,5 +392,105 @@ class message_search {
         }
 
         return [$fromsql, $wheresql, $ordersql, $params];
+    }
+
+    /**
+     * Returns a searched text without leading, trailing or repeated spaces.
+     *
+     * @param string $text Text typed by the user.
+     * @return string
+     */
+    private static function clean_text(string $text): string {
+        return trim(preg_replace('/\s+/u', ' ', $text) ?? $text);
+    }
+
+    /**
+     * Returns the SQL that finds the participants of messages whose name contains a text.
+     *
+     * Names are stored as they are written, so the text is compared as typed, hyphens and
+     * apostrophes included. It is compared normalized too, which finds a name typed with stray
+     * punctuation.
+     *
+     * @param string $prefix Prefix of the parameters.
+     * @param int[] $roles Roles of the participants, message ROLE_* constants.
+     * @param string $text Text to find, not empty.
+     * @param int|int[] $courseids ID or IDs of the searched courses.
+     * @param bool $drafts Whether to leave out the draft recipients withheld from the user.
+     * @return array Array with the FROM and WHERE fragment, of aliases mu and u, and its parameters.
+     */
+    private function participants_sql(string $prefix, array $roles, string $text, $courseids, bool $drafts = true): array {
+        global $CFG, $DB;
+
+        $fullnamefield = $DB->sql_fullname('u.firstname', 'u.lastname');
+        [$rolesql, $params] = $DB->get_in_or_equal($roles, SQL_PARAMS_NAMED, $prefix . 'role');
+        $params[$prefix . 'guestid'] = $CFG->siteguest;
+
+        $namesqls = [];
+        foreach (array_unique([$text, message::normalize_text($text, FORMAT_PLAIN)]) as $i => $name) {
+            if ($name != '') {
+                $namesqls[] = $DB->sql_like($fullnamefield, ":{$prefix}fullname{$i}", false, false);
+                $params["{$prefix}fullname{$i}"] = '%' . $DB->sql_like_escape($name) . '%';
+            }
+        }
+
+        $sql = "FROM {local_mail_message_users} mu"
+            . " JOIN {user} u ON u.id = mu.userid"
+            . " WHERE u.id <> :{$prefix}guestid AND u.deleted = 0 AND u.confirmed = 1"
+            . " AND mu.role $rolesql"
+            . " AND (" . implode(' OR ', $namesqls) . ")";
+
+        if ($drafts && $this->draft !== false && $roles != [message::ROLE_FROM]) {
+            $withheldids = $this->withheld_recipients($text, $courseids);
+            if ($withheldids) {
+                [$withheldsql, $withheldparams] = $DB->get_in_or_equal($withheldids, SQL_PARAMS_NAMED, $prefix . 'id', false);
+                $sql .= " AND mu.id $withheldsql";
+                $params = array_merge($params, $withheldparams);
+            }
+        }
+
+        return [$sql, $params];
+    }
+
+    /**
+     * Returns the recipients of the user's drafts that have a matching name the user cannot be told.
+     *
+     * The responses withhold these names ({@see user_search::nameable_recipients()}), and a search
+     * that found the draft by one of them would confirm it. Only the matching recipients are
+     * checked: almost always none, so the usual cost is one query over the user's own drafts.
+     *
+     * @param string $text Text to find, not empty.
+     * @param int|int[] $courseids ID or IDs of the searched courses.
+     * @return int[] IDs of rows of local_mail_message_users.
+     */
+    private function withheld_recipients(string $text, $courseids): array {
+        global $DB;
+
+        if (!$courseids) {
+            return [];
+        }
+
+        $roles = [message::ROLE_TO, message::ROLE_CC];
+        [$usersql, $params] = $this->participants_sql('withheld', $roles, $text, $courseids, false);
+        [$coursesql, $courseparams] = $DB->get_in_or_equal($courseids, SQL_PARAMS_NAMED, 'withheldcourse');
+        $sql = "SELECT mu.id, mu.courseid, mu.userid $usersql"
+            . " AND mu.messageid IN (SELECT a.messageid FROM {local_mail_message_users} a"
+            . " WHERE a.userid = :withheldauthor AND a.courseid $coursesql AND a.draft = 1 AND a.role = :withheldrolefrom)";
+        $params = array_merge($params, $courseparams);
+        $params['withheldauthor'] = $this->user->id;
+        $params['withheldrolefrom'] = message::ROLE_FROM;
+
+        $recipients = [];
+        foreach ($DB->get_records_sql($sql, $params) as $record) {
+            $recipients[$record->courseid][$record->id] = (int) $record->userid;
+        }
+
+        $result = [];
+        foreach ($recipients as $courseid => $userids) {
+            $nameable = user_search::nameable_recipients($this->user, course::get($courseid), array_unique($userids));
+            $withheld = array_filter($userids, fn(int $userid): bool => !isset($nameable[$userid]));
+            $result = array_merge($result, array_keys($withheld));
+        }
+
+        return $result;
     }
 }

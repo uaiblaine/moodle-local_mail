@@ -59,13 +59,6 @@ SPDX-License-Identifier: GPL-3.0-or-later
         loading = true;
         window.clearTimeout(timeoutId);
 
-        if (course?.groupmode != GroupMode.No && !$store.draftGroups?.length) {
-            loading = false;
-            expanded = true;
-            error = $store.strings.errornogroups;
-            return;
-        }
-
         timeoutId = window.setTimeout(
             async () => {
                 const request: ServiceRequest = {
@@ -90,7 +83,14 @@ SPDX-License-Identifier: GPL-3.0-or-later
                 }
                 users = responses.pop() as ReadonlyArray<User>;
                 if (!users.length) {
-                    error = $store.strings.nousersfound;
+                    // Without a group the search still finds the users who see every group. If
+                    // there are none and nothing was filtered, the missing group is the reason.
+                    const nogroups =
+                        course?.groupmode != GroupMode.No && !$store.draftGroups?.length;
+                    error =
+                        nogroups && !request.query.fullname && !request.query.roleid
+                            ? $store.strings.errornogroups
+                            : $store.strings.nousersfound;
                 } else if (users.length > limit) {
                     error = $store.strings.toomanyusersfound;
                 } else {

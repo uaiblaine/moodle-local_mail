@@ -62,6 +62,19 @@ class user_search {
     public bool $readers = false;
 
     /**
+     * Whether the users found are listed to the searching user, who did not name them.
+     *
+     * Under separate groups, sharing a group lets a user mail another one, as it lets them view
+     * each other's profile in core (groups_user_groups_visible()). A group whose members only see
+     * their own membership counts for that too, but a list must not tell who else is in it: those
+     * users are left out unless something else puts them in reach. Set by the recipient search of
+     * the composer; the checks of users already named (a send, a draft, a profile) leave it off.
+     *
+     * @var bool
+     */
+    public bool $listing = false;
+
+    /**
      * Constructs the criteria for searching users.
      *
      * @param user $user Search users visible by this user.
@@ -70,6 +83,34 @@ class user_search {
     public function __construct(user $user, course $course) {
         $this->user = $user;
         $this->course = $course;
+    }
+
+    /**
+     * Returns which recipients of a draft can be named to its author.
+     *
+     * A draft can hold users its author may not mail: ones stored before draft writes were
+     * checked, or ones who became unreachable since. Every place that shows or searches the
+     * names of a draft's recipients asks here.
+     *
+     * In a course the author can only read, a frozen one among them, nobody may be mailed, so
+     * every recipient would be withheld. They are named while they can still read mail in the
+     * course: the draft cannot be edited there, so it cannot gain one.
+     *
+     * @param user $author Author of the draft.
+     * @param course $course Course of the draft.
+     * @param int[] $ids IDs of the recipients.
+     * @return user[] Recipients that can be named, indexed by ID.
+     */
+    public static function nameable_recipients(user $author, course $course, array $ids): array {
+        if (!$ids) {
+            return [];
+        }
+
+        $search = new self($author, $course);
+        $search->include = $ids;
+        $search->readers = !$author->can_use_mail($course);
+
+        return $search->get();
     }
 
     /**
@@ -183,16 +224,23 @@ class user_search {
             $params = array_merge($params, $ctx1params, $ctx2params);
         }
 
+        $viewhiddengroups = has_capability('moodle/course:viewhiddengroups', $context, $this->user->id);
+
         // Separate groups: a sender who cannot see every group reaches the members of their own
         // groups and the users who can see every group. The send path validates recipients through
-        // this same query, so what the composer lists and what a send accepts stay the same set.
+        // this same query, so the composer lists nobody a send refuses; see $listing for the
+        // members a send accepts and the composer does not list.
         $restricted = $this->course->groupmode == SEPARATEGROUPS
             && !has_capability('moodle/site:accessallgroups', $context, $this->user->id);
         if ($restricted) {
             [$allgroupssql, $allgroupsparams] = get_with_capability_sql($context, 'moodle/site:accessallgroups');
             $reachsql = "u.id IN ($allgroupssql)";
             $params = array_merge($params, $allgroupsparams);
-            $groupids = array_keys(groups_get_all_groups($this->course->id, $this->user->id));
+            $owngroups = groups_get_all_groups($this->course->id, $this->user->id);
+            if ($this->listing && !$viewhiddengroups) {
+                $owngroups = array_filter($owngroups, fn($group) => $group->visibility != GROUPS_VISIBILITY_OWN);
+            }
+            $groupids = array_keys($owngroups);
             if ($groupids) {
                 [$ownsql, $ownparams] = $DB->get_in_or_equal($groupids, SQL_PARAMS_NAMED, 'owngroup');
                 $reachsql .= " OR u.id IN (SELECT gm1.userid FROM {groups_members} gm1 WHERE gm1.groupid $ownsql)";
@@ -214,6 +262,26 @@ class user_search {
         if ($this->groupid) {
             $groupsql = "u.id IN (SELECT gm.userid FROM {groups_members} gm WHERE gm.groupid = :groupid)";
             $params['groupid'] = $this->groupid;
+            if (!$viewhiddengroups) {
+                /*
+                 * The members core would list to this user: the rule of
+                 * \core_group\visibility::sql_member_visibility_where(), which reads $USER instead
+                 * of the searching user. Its clause for the user's own row in a group that shows
+                 * only that is left out, as nobody finds themselves here.
+                 */
+                $groupsql = "u.id IN (SELECT gm.userid
+                                        FROM {groups_members} gm
+                                        JOIN {groups} g ON g.id = gm.groupid
+                                       WHERE gm.groupid = :groupid
+                                             AND (g.visibility = :visibleall
+                                                  OR g.visibility = :visiblemembers
+                                                  AND EXISTS (SELECT 1
+                                                                FROM {groups_members} gm2
+                                                               WHERE gm2.groupid = g.id AND gm2.userid = :groupviewer)))";
+                $params['visibleall'] = GROUPS_VISIBILITY_ALL;
+                $params['visiblemembers'] = GROUPS_VISIBILITY_MEMBERS;
+                $params['groupviewer'] = $this->user->id;
+            }
             if ($restricted) {
                 // Users who see every group are reachable from every group, usually without being
                 // members of any, so a restricted sender finds them under each of their groups.

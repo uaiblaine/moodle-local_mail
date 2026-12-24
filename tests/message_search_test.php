@@ -144,14 +144,15 @@ final class message_search_test extends test\testcase {
             if ($search->content != '') {
                 $found = false;
                 $pattern = message::normalize_text($search->content, FORMAT_PLAIN);
+                self::assertNotSame('', $pattern, 'The expected result of a text without letters is not covered here');
                 if (\core_text::strpos(message::normalize_text($message->subject, FORMAT_PLAIN), $pattern) !== false) {
                     $found = true;
                 }
                 if (\core_text::strpos(message::normalize_text($message->content, FORMAT_PLAIN), $pattern) !== false) {
                     $found = true;
                 }
-                foreach ([$message->sender(), ...$message->recipients(message::ROLE_TO, message::ROLE_CC)] as $user) {
-                    if (\core_text::strpos($user->fullname(), $pattern) !== false) {
+                foreach ([$message->sender(), ...self::searchable_recipients($message)] as $user) {
+                    if (\core_text::strpos($user->fullname(), $search->content) !== false) {
                         $found = true;
                     }
                 }
@@ -160,16 +161,14 @@ final class message_search_test extends test\testcase {
                 }
             }
             if ($search->sendername != '') {
-                $pattern = message::normalize_text($search->sendername, FORMAT_PLAIN);
-                if (\core_text::strpos($message->sender()->fullname(), $pattern) === false) {
+                if (\core_text::strpos($message->sender()->fullname(), $search->sendername) === false) {
                     continue;
                 }
             }
             if ($search->recipientname != '') {
                 $found = false;
-                $pattern = message::normalize_text($search->recipientname, FORMAT_PLAIN);
-                foreach ($message->recipients(message::ROLE_TO, message::ROLE_CC) as $user) {
-                    if (\core_text::strpos($user->fullname(), $pattern) !== false) {
+                foreach (self::searchable_recipients($message) as $user) {
+                    if (\core_text::strpos($user->fullname(), $search->recipientname) !== false) {
                         $found = true;
                     }
                 }
@@ -186,5 +185,87 @@ final class message_search_test extends test\testcase {
         }
 
         return $result;
+    }
+
+    /**
+     * Returns the recipients of a message whose name a search can find it by.
+     *
+     * @param message $message Message.
+     * @return user[] All but Bcc, and for a draft only the ones its author can be told.
+     */
+    private static function searchable_recipients(message $message): array {
+        $recipients = $message->recipients(message::ROLE_TO, message::ROLE_CC);
+        if ($message->draft) {
+            $ids = array_column($recipients, 'id');
+            $nameable = user_search::nameable_recipients($message->sender(), $message->course, $ids);
+            $recipients = array_filter($recipients, fn(user $user): bool => isset($nameable[$user->id]));
+        }
+
+        return $recipients;
+    }
+
+    public function test_names_with_punctuation(): void {
+        $generator = self::getDataGenerator();
+        $course = new course($generator->create_course());
+        $names = [
+            'user' => ['Plain', 'Reader'],
+            'punctuated' => ['Ana-Maria', "Sant'Ana"],
+            'plain' => ['Ana Maria', 'Santana'],
+        ];
+        $u = [];
+        foreach ($names as $key => [$firstname, $lastname]) {
+            $u[$key] = new user($generator->create_user(['firstname' => $firstname, 'lastname' => $lastname]));
+            $generator->enrol_user($u[$key]->id, $course->id);
+        }
+        $ids = [];
+        foreach (['punctuated', 'plain'] as $key) {
+            foreach (['received' => [$u[$key], $u['user']], 'sent' => [$u['user'], $u[$key]]] as $way => [$from, $to]) {
+                $data = message_data::new($course, $from);
+                $data->to = [$to];
+                $data->subject = 'Well-known subject';
+                $data->content = 'Text';
+                $message = message::create($data);
+                $message->send(time());
+                $ids["$key $way"] = $message->id;
+            }
+        }
+        $find = function (string $field, string $text) use ($u, $ids): array {
+            $search = new message_search($u['user']);
+            $search->$field = $text;
+            $found = array_keys($search->get());
+            self::assertCount($search->count(), $found);
+            return array_keys(array_intersect($ids, $found));
+        };
+
+        self::assertEqualsCanonicalizing(['punctuated received'], $find('sendername', "Maria Sant'Ana"));
+        // The name written without its hyphen is found too, as it was before.
+        self::assertEqualsCanonicalizing(['punctuated received', 'plain received'], $find('sendername', 'Ana-Maria'));
+        self::assertEqualsCanonicalizing(['punctuated sent'], $find('recipientname', "Sant'Ana"));
+        self::assertEqualsCanonicalizing(['punctuated received', 'punctuated sent'], $find('content', "Sant'Ana"));
+        self::assertEqualsCanonicalizing(['punctuated received', 'punctuated sent'], $find('content', '-'));
+
+        // Text that matches nothing matches nothing, whatever it is made of.
+        foreach (['content', 'sendername', 'recipientname'] as $field) {
+            self::assertSame([], $find($field, '???'), $field);
+            self::assertSame([], $find($field, '%'), $field);
+        }
+
+        // What already worked: stray punctuation and spaces around a name, and the normalized text.
+        self::assertEqualsCanonicalizing(['plain received'], $find('sendername', ' Ana,  Maria '));
+        self::assertEqualsCanonicalizing(['plain sent'], $find('recipientname', 'ana   maria santana'));
+        self::assertCount(4, $find('content', 'well-known'));
+        self::assertCount(4, $find('content', '  '));
+    }
+
+    public function test_content_search_looks_at_the_participants_of_each_message_only(): void {
+        $user = new user(self::getDataGenerator()->create_user());
+        $search = new message_search($user);
+        $search->content = 'a';
+
+        [, $wheresql] = (new \ReflectionMethod($search, 'get_base_sql'))->invoke($search);
+
+        // A list of every matching message of the site would not name the row of the listing.
+        self::assertStringContainsString('mu.messageid = i.messageid', $wheresql);
+        self::assertStringNotContainsString('i.messageid IN (SELECT', $wheresql);
     }
 }

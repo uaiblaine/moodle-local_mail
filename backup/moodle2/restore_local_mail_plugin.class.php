@@ -30,6 +30,9 @@
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 class restore_local_mail_plugin extends restore_local_plugin {
+    /** @var int[] IDs of the messages of the course that lost their attachments and get them back. */
+    private array $reattached = [];
+
     /**
      * Declares the paths of the backup file that are processed by this plugin.
      *
@@ -55,14 +58,28 @@ class restore_local_mail_plugin extends restore_local_plugin {
     /**
      * Inserts a restored message and maps its old identifier to the new one.
      *
+     * A message the course still holds is not inserted again: restoring a backup over its own
+     * course, contents deleted or not, leaves the mail in place, and a second copy would show
+     * everybody each message twice. It keeps its current state, which is newer than the backup.
+     *
      * @param array $data Contents of the message element of the backup file.
-     * @return void
+     * @return int|null SKIP_ALL_CHILDREN if the message is kept, so that its references, users and
+     *     labels are not inserted again.
      */
     public function process_local_mail_message($data) {
         global $DB;
 
+        $courseid = $this->get_mappingid('course', $data['courseid']);
+        if ($this->task->is_samesite()) {
+            $kept = $DB->get_record('local_mail_messages', ['id' => $data['id'], 'courseid' => $courseid], 'id, attachments');
+            if ($kept) {
+                $this->keep_message((int) $kept->id, $data['attachments'] > 0 && !$kept->attachments);
+                return restore_structure_step::SKIP_ALL_CHILDREN;
+            }
+        }
+
         $record = new \stdClass();
-        $record->courseid = $this->get_mappingid('course', $data['courseid']);
+        $record->courseid = $courseid;
         $record->subject = $data['subject'];
         $record->content = $data['content'];
         $record->format = $data['format'];
@@ -76,6 +93,32 @@ class restore_local_mail_plugin extends restore_local_plugin {
         $newid = $DB->insert_record('local_mail_messages', $record);
 
         $this->set_mapping('local_mail_message', $data['id'], $newid, true);
+        return null;
+    }
+
+    /**
+     * Maps a message of the backup to itself, the one the course still holds.
+     *
+     * Emptying the course deleted the attachments, so they come back from the backup, unless the
+     * content of the message has been erased since.
+     *
+     * @param int $id ID of the message.
+     * @param bool $lostfiles Whether the backup holds attachments that the message has lost.
+     */
+    private function keep_message(int $id, bool $lostfiles): void {
+        global $DB;
+
+        $erased = $lostfiles && $DB->record_exists('local_mail_message_users', [
+            'messageid' => $id,
+            'role' => \local_mail\message::ROLE_FROM,
+            'deleted' => \local_mail\message::DELETED_CONTENT,
+        ]);
+        $reattach = $lostfiles && !$erased;
+        if ($reattach) {
+            $this->reattached[] = $id;
+        }
+
+        $this->set_mapping('local_mail_message', $id, $id, $reattach);
     }
 
     /**
@@ -189,6 +232,23 @@ class restore_local_mail_plugin extends restore_local_plugin {
      * @return void
      */
     protected function after_execute_course() {
+        global $DB;
+
         $this->add_related_files('local_mail', 'message', 'local_mail_message');
+
+        // Counted from the files, as some of them may be missing from the backup.
+        $contextid = \context_course::instance($this->task->get_courseid())->id;
+        foreach ($this->reattached as $id) {
+            $select = 'contextid = :contextid AND component = :component AND filearea = :filearea'
+                . ' AND itemid = :itemid AND filename <> :directory';
+            $count = $DB->count_records_select('files', $select, [
+                'contextid' => $contextid,
+                'component' => 'local_mail',
+                'filearea' => 'message',
+                'itemid' => $id,
+                'directory' => '.',
+            ]);
+            $DB->set_field('local_mail_messages', 'attachments', $count, ['id' => $id]);
+        }
     }
 }

@@ -101,34 +101,45 @@ final class sender {
     /**
      * Sends a draft and notifies each of its recipients.
      *
+     * The draft is read again under its lock, so what is checked and sent is what is stored, and
+     * two overlapping sends, or a send and an autosave, cannot both act on it. The given object is
+     * not updated.
+     *
      * @param user $sender Sender.
      * @param message $message Draft to send.
      * @throws exception If the message is not a draft the sender may edit, its recipients are not
      *     valid or its subject is empty.
      */
     public static function send(user $sender, message $message): void {
-        if (!$sender->can_edit_message($message)) {
-            throw new exception('errormessagenotfound', $message->id);
-        }
+        $message = message::with_draft_lock($message->id, function (message $message) use ($sender): message {
+            if (!$sender->can_edit_message($message)) {
+                throw new exception('errormessagenotfound', $message->id);
+            }
 
-        self::check_recipients($sender, $message->course, array_column($message->recipients(), 'id'));
+            self::check_recipients($sender, $message->course, array_column($message->recipients(), 'id'));
 
-        if (!\core_text::strlen(trim($message->subject))) {
-            throw new exception('erroremptysubject');
-        }
+            if (!\core_text::strlen(trim($message->subject))) {
+                throw new exception('erroremptysubject');
+            }
+
+            $message->send(time());
+
+            return $message;
+        });
 
         /*
          * Sent first, notified after: the message is in every recipient's mailbox once send()
          * returns, and a notification is only a pointer to it. A processor failing part way
          * through the loop must not undo a send the recipients can already read.
          */
-        $message->send(time());
-
         message_sent::create_from_message($message)->trigger();
 
         $renderer = renderer::get_instance();
-        foreach ($message->recipients() as $recipient) {
-            $notificationid = message_send($renderer->notification($message, $recipient));
+        $recipients = $message->recipients();
+        $locales = renderer::recipient_locales(array_column($recipients, 'id'));
+        foreach ($recipients as $recipient) {
+            $notification = $renderer->notification($message, $recipient, $locales[$recipient->id] ?? null);
+            $notificationid = message_send($notification);
             if ($notificationid && get_user_preferences('local_mail_markasread', false, $recipient->id)) {
                 $message->set_unread($recipient, false);
             }
