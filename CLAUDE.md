@@ -148,7 +148,9 @@ object the request read before. The model refuses a stale object by itself
 attachment counts whose files core has deleted; it never deletes a message,
 because nothing could bring one back when the backup has no users. Restoring
 over the same course maps the messages it still holds to themselves. An id
-identifies a message only on the same site.
+identifies a message only on the same site. Such a message gets its files back only
+while its `time` is the one in the backup: `update()` and `send()` write it, so a
+message written since may have lost a file because its author took it out.
 
 **`timedeleted` with `deleted = 0` marks a restored update.** `set_deleted()` leaves
 the time there when generated mail comes out of the trash, and the stage that

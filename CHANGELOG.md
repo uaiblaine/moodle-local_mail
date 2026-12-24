@@ -46,8 +46,8 @@
   before, but no longer announce attachments that are gone. When the backup carries user data
   and the restore overwrites the course configuration, which is when Moodle reads its mail, a
   message the course still holds is not inserted again, and gets its attachments back from the
-  backup unless its content has been erased since. The same holds for merging a backup into its
-  own course.
+  backup unless it has been edited, sent or erased since, so a file its author took out of the
+  draft does not come back. The same holds for merging a backup into its own course.
 - **The recipient search no longer lists the members of a group that hides them.** In a group
   with the visibility "Only see own membership", a member could list the others through the group
   filter, or without one under separate groups. Such a group is not offered as a filter and its

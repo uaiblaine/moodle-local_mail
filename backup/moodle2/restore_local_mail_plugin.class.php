@@ -71,9 +71,13 @@ class restore_local_mail_plugin extends restore_local_plugin {
 
         $courseid = $this->get_mappingid('course', $data['courseid']);
         if ($this->task->is_samesite()) {
-            $kept = $DB->get_record('local_mail_messages', ['id' => $data['id'], 'courseid' => $courseid], 'id, attachments');
+            $conditions = ['id' => $data['id'], 'courseid' => $courseid];
+            $kept = $DB->get_record('local_mail_messages', $conditions, 'id, attachments, time');
             if ($kept) {
-                $this->keep_message((int) $kept->id, $data['attachments'] > 0 && !$kept->attachments);
+                // Every write of a draft and its sending set the time. After one, a missing file may
+                // be one that its author took out.
+                $unwritten = (int) $data['time'] === (int) $kept->time;
+                $this->keep_message((int) $kept->id, $data['attachments'] > 0 && !$kept->attachments && $unwritten);
                 return restore_structure_step::SKIP_ALL_CHILDREN;
             }
         }
@@ -100,7 +104,7 @@ class restore_local_mail_plugin extends restore_local_plugin {
      * Maps a message of the backup to itself, the one the course still holds.
      *
      * Emptying the course deleted the attachments, so they come back from the backup, unless the
-     * content of the message has been erased since.
+     * message has been written, sent or erased since.
      *
      * @param int $id ID of the message.
      * @param bool $lostfiles Whether the backup holds attachments that the message has lost.

@@ -118,7 +118,8 @@ messages and loses their attachments, which Moodle deletes with every other
 file of the course. Restoring a backup with user data over the same course, with
 "Overwrite course configuration" set (Moodle does not read the mail of the
 backup otherwise), brings the attachments back and does not duplicate the
-messages. Labels are kept until their owner
+messages; a message edited, sent or erased since the backup does not get its
+attachments back. Labels are kept until their owner
 deletes them. Deleting a user account removes their drafts, their labels and
 their place in every message they did not send (received mail and other users'
 drafts); the messages they sent stay for as long as a recipient holds them,

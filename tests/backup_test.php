@@ -601,4 +601,67 @@ final class backup_test extends test\testcase {
             self::assert_attachments(['purged.txt' => 'purged'], $restored);
         }
     }
+
+    public function test_restore_leaves_a_message_written_since_the_backup_alone(): void {
+        set_config('enablebackup', 1, 'local_mail');
+
+        foreach ([\backup::TARGET_EXISTING_DELETING, \backup::TARGET_EXISTING_ADDING] as $target) {
+            $generator = self::getDataGenerator();
+            $user1 = new user($generator->create_user());
+            $user2 = new user($generator->create_user());
+            $course = new course($generator->create_course());
+            $generator->enrol_user($user1->id, $course->id);
+            $generator->enrol_user($user2->id, $course->id);
+
+            self::setUser($user1->id);
+            $messages = [];
+            foreach (['removed', 'replaced', 'untouched'] as $name) {
+                $data = message_data::new($course, $user1);
+                $data->to = [$user2];
+                $data->subject = $name;
+                $data->time = time() - HOURSECS;
+                self::create_draft_file($data->draftitemid, 'old.txt', 'Old');
+                $messages[$name] = message::create($data);
+            }
+            $messages['untouched']->send(time() - HOURSECS);
+
+            self::setAdminUser();
+            $backupid = self::backup_course($course->id, true);
+
+            // Since the backup, their author took the file out of two drafts and sent them.
+            self::setUser($user1->id);
+            foreach (['removed', 'replaced'] as $name) {
+                $draftitemid = file_get_unused_draft_itemid();
+                if ($name == 'replaced') {
+                    self::create_draft_file($draftitemid, 'new.txt', 'New');
+                }
+                external::update_message($messages[$name]->id, [
+                    'courseid' => $course->id,
+                    'to' => [$user2->id],
+                    'subject' => $name,
+                    'content' => '',
+                    'format' => FORMAT_HTML,
+                    'draftitemid' => $draftitemid,
+                ]);
+                external::send_message($messages[$name]->id);
+            }
+
+            self::setAdminUser();
+            self::restore_course($backupid, true, $course->id, $target);
+
+            // The file its author took out stays out. The new one goes with the contents of the course.
+            $newfiles = $target == \backup::TARGET_EXISTING_ADDING ? ['new.txt' => 'New'] : [];
+            foreach (['removed' => [], 'replaced' => $newfiles] as $name => $files) {
+                $message = message::get($messages[$name]->id);
+                self::assertFalse($message->draft);
+                self::assert_attachments($files, $message);
+                self::assertSame(count($files), $message->attachments);
+            }
+
+            // The control: a message nobody has written since keeps its file, or gets it back.
+            $untouched = message::get($messages['untouched']->id);
+            self::assert_attachments(['old.txt' => 'Old'], $untouched);
+            self::assertSame(1, $untouched->attachments);
+        }
+    }
 }
