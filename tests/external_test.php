@@ -2690,6 +2690,8 @@ final class external_test extends test\testcase {
     }
 
     public function test_search_users_without_a_group(): void {
+        global $DB;
+
         ['course' => $course, 'groups' => $groups, 'users' => $u] = self::generate_groups_data();
         $names = fn(array $result): array => array_column($result, 'id');
 
@@ -2697,7 +2699,9 @@ final class external_test extends test\testcase {
         self::setUser($u['studentnone']->id);
         self::assertSame([], external::get_groups($course->id));
         self::assertEquals([$u['teacher']->id], $names(external::search_users(['courseid' => $course->id])));
-        self::assertSame([], external::search_users(['courseid' => $course->id, 'fullname' => $u['studentb']->lastname]));
+        // A name of their own: the generator draws names, and may draw the teacher's again.
+        $DB->set_field('user', 'lastname', 'Unreachable', ['id' => $u['studentb']->id]);
+        self::assertSame([], external::search_users(['courseid' => $course->id, 'fullname' => 'Unreachable']));
 
         // A group that is not theirs is still refused.
         try {
