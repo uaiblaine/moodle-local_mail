@@ -797,6 +797,22 @@ class external extends external_api {
     public static function search_messages_response(user $user, array $messages) {
         $renderer = \local_mail\output\renderer::get_instance();
 
+        // Recipients of the drafts of the page that can be named, with one search per course.
+        $draftcourses = [];
+        $draftrecipientids = [];
+        foreach ($messages as $message) {
+            if ($message->draft) {
+                $draftcourses[$message->course->id] = $message->course;
+                foreach ($message->recipients() as $recipient) {
+                    $draftrecipientids[$message->course->id][$recipient->id] = $recipient->id;
+                }
+            }
+        }
+        $nameable = [];
+        foreach ($draftcourses as $courseid => $course) {
+            $nameable[$courseid] = user_search::nameable_recipients($user, $course, $draftrecipientids[$courseid] ?? []);
+        }
+
         $result = [];
 
         foreach ($messages as $message) {
@@ -808,6 +824,10 @@ class external extends external_api {
             foreach ($message->recipients() as $recipient) {
                 $role = $message->role($recipient);
                 if ($role == message::ROLE_BCC && $user->id != $recipient->id && $user->id != $sender->id) {
+                    continue;
+                }
+                if ($message->draft && !isset($nameable[$course->id][$recipient->id])) {
+                    $recipients[] = self::withheld_recipient_response($role, $recipient);
                     continue;
                 }
                 $recipients[] = [
@@ -862,6 +882,30 @@ class external extends external_api {
         }
 
         return $result;
+    }
+
+    /**
+     * Describes a recipient of a draft whose identity is withheld from its author.
+     *
+     * See {@see user_search::nameable_recipients()}. The id stays so that the form can still list
+     * and remove them. The sort key puts them after the named recipients without reading their
+     * names.
+     *
+     * @param int $role Role of the recipient, a message ROLE_* constant.
+     * @param user $recipient Recipient.
+     * @return array Data of the recipient, ready to be returned by an external function.
+     */
+    private static function withheld_recipient_response(int $role, user $recipient): array {
+        return [
+            'type' => message::role_names()[$role],
+            'id' => $recipient->id,
+            'firstname' => '',
+            'lastname' => '',
+            'fullname' => get_string('unavailablerecipient', 'local_mail'),
+            'pictureurl' => '',
+            'profileurl' => '',
+            'sortorder' => sprintf("1\n\n\n%010d", $recipient->id),
+        ];
     }
 
     /**
@@ -1027,15 +1071,9 @@ class external extends external_api {
         $search->include = array_column($recipients, 'id');
         $validrecipients = $search->get();
 
-        // In a course the user can only read, a frozen one among them, nobody may be mailed, so
-        // every recipient of their draft would be withheld. They are named while they can still
-        // read mail in the course: the draft cannot be edited there, so it cannot gain one.
-        $readablerecipients = [];
-        if ($message->draft && !$user->can_use_mail($course)) {
-            $search = new user_search($user, $course);
-            $search->include = array_column($recipients, 'id');
-            $search->readers = true;
-            $readablerecipients = $search->get();
+        $nameablerecipients = [];
+        if ($message->draft) {
+            $nameablerecipients = user_search::nameable_recipients($user, $course, array_column($recipients, 'id'));
         }
 
         foreach ($recipients as $recipient) {
@@ -1044,22 +1082,8 @@ class external extends external_api {
                 continue;
             }
             $isvalid = isset($validrecipients[$recipient->id]);
-            if ($message->draft && !$isvalid && !isset($readablerecipients[$recipient->id])) {
-                // A draft can hold users its author may not mail: ones stored before draft
-                // writes were checked, or ones who became unreachable since. Their identity is
-                // withheld; the id stays so that the form can still list and remove them. The
-                // sort key puts them after the named recipients without reading their names.
-                $result['recipients'][] = [
-                    'type' => message::role_names()[$role],
-                    'id' => $recipient->id,
-                    'firstname' => '',
-                    'lastname' => '',
-                    'fullname' => get_string('unavailablerecipient', 'local_mail'),
-                    'pictureurl' => '',
-                    'profileurl' => '',
-                    'sortorder' => sprintf("1\n\n\n%010d", $recipient->id),
-                    'isvalid' => false,
-                ];
+            if ($message->draft && !isset($nameablerecipients[$recipient->id])) {
+                $result['recipients'][] = self::withheld_recipient_response($role, $recipient) + ['isvalid' => false];
                 continue;
             }
             $result['recipients'][] = [
@@ -1401,24 +1425,33 @@ class external extends external_api {
         $user = self::current_user();
         $message = message::get($params['messageid']);
 
-        if (!$user->can_view_message($message)) {
-            throw new exception('errormessagenotfound', $message->id);
-        }
+        $apply = function (message $message) use ($user, $params): void {
+            if (!$user->can_view_message($message)) {
+                throw new exception('errormessagenotfound', $message->id);
+            }
 
-        $previous = $message->deleted($user);
-        $message->set_deleted($user, $params['deleted']);
+            $previous = $message->deleted($user);
+            $message->set_deleted($user, $params['deleted']);
 
-        if ($params['deleted'] == $previous) {
-            // Nothing changed, so there is nothing to record.
-            return null;
-        } else if ($params['deleted'] == message::DELETED) {
-            event\message_deleted::create_from_message($message)->trigger();
-        } else if ($params['deleted'] == message::NOT_DELETED) {
-            event\message_restored::create_from_message($message)->trigger();
-        } else if ($message->draft) {
-            event\draft_deleted::create_from_message($message)->trigger();
+            if ($params['deleted'] == $previous) {
+                // Nothing changed, so there is nothing to record.
+                return;
+            } else if ($params['deleted'] == message::DELETED) {
+                event\message_deleted::create_from_message($message)->trigger();
+            } else if ($params['deleted'] == message::NOT_DELETED) {
+                event\message_restored::create_from_message($message)->trigger();
+            } else if ($message->draft) {
+                event\draft_deleted::create_from_message($message)->trigger();
+            } else {
+                event\message_deleted_forever::create_from_message($message)->trigger();
+            }
+        };
+
+        if ($message->draft) {
+            // Another session may be sending it, and deleting a draft deletes the message itself.
+            message::with_draft_lock($message->id, $apply);
         } else {
-            event\message_deleted_forever::create_from_message($message)->trigger();
+            $apply($message);
         }
 
         return null;
@@ -1472,9 +1505,10 @@ class external extends external_api {
         do {
             $messages = $search->get(0, $batchsize);
             foreach ($messages as $message) {
-                $message->set_deleted($user, message::DELETED_FOREVER);
                 if ($message->draft) {
-                    event\draft_deleted::create_from_message($message)->trigger();
+                    self::delete_trashed_draft($user, $message->id);
+                } else {
+                    $message->set_deleted($user, message::DELETED_FOREVER);
                 }
             }
             $count += count($messages);
@@ -1483,6 +1517,34 @@ class external extends external_api {
         event\trash_emptied::create_from_course($course, $count)->trigger();
 
         return null;
+    }
+
+    /**
+     * Deletes forever a draft found in the trash of its author, unless it has left the trash since.
+     *
+     * Under the lock of the draft, as another session may be sending it: what is deleted then is
+     * the author's copy of a sent message, not the message its recipients hold.
+     *
+     * @param user $user Author of the draft.
+     * @param int $messageid ID of the draft.
+     */
+    private static function delete_trashed_draft(user $user, int $messageid): void {
+        try {
+            message::with_draft_lock($messageid, function (message $message) use ($user): void {
+                if ($message->deleted($user) != message::DELETED) {
+                    return;
+                }
+                $message->set_deleted($user, message::DELETED_FOREVER);
+                if ($message->draft) {
+                    event\draft_deleted::create_from_message($message)->trigger();
+                }
+            });
+        } catch (exception $e) {
+            // Another session deleted it first, which is what was asked for.
+            if ($e->errorcode != 'errormessagenotfound') {
+                throw $e;
+            }
+        }
     }
 
     /**
@@ -1882,6 +1944,10 @@ class external extends external_api {
     /**
      * Searches users that can exchange messages with the current user in a course.
      *
+     * Group 0 is accepted from a user who cannot see every group: the search is limited to who
+     * they can reach, which without a group is whoever sees every group. A role the user cannot
+     * view lists nobody, as the filter would otherwise tell who holds it.
+     *
      * @return array Data of the found users.
      * @throws exception If the course or the group is not accessible to the user.
      */
@@ -1895,6 +1961,7 @@ class external extends external_api {
         }
 
         $search = new user_search($user, $course);
+        $search->listing = true;
 
         if ($params['query']['roleid']) {
             $search->roleid = $params['query']['roleid'];
@@ -1912,8 +1979,12 @@ class external extends external_api {
             $search->include = $params['query']['include'];
         }
 
-        if (!$user->can_view_group($search->course, $search->groupid)) {
+        if ($search->groupid && !$user->can_view_group($search->course, $search->groupid)) {
             throw new exception('errorgroupnotfound');
+        }
+
+        if ($search->roleid && !array_key_exists($search->roleid, $course->get_viewable_roles($user))) {
+            return [];
         }
 
         $users = $search->get($params['offset'], $params['limit']);
@@ -2241,41 +2312,44 @@ class external extends external_api {
 
         $user = self::current_user();
 
-        $message = message::get($params['messageid']);
-        if (!$user->can_edit_message($message)) {
-            throw new exception('errormessagenotfound', $message->id);
-        }
-
-        $course = course::get($params['data']['courseid']);
-        if (!$user->can_use_mail($course)) {
-            throw new exception('errorcoursenotfound', $course->id);
-        }
-
-        $data = message_data::new($course, $user);
-        $data->subject = $params['data']['subject'];
-        $data->content = $params['data']['content'];
-        $data->format = $params['data']['format'];
-        $data->draftitemid = $params['data']['draftitemid'];
-        // A draft hands back the name and picture of every recipient it holds, so a user added
-        // now must be one the sender may mail in the course. Users already on the draft stay
-        // even if they are no longer reachable: update() drops every recipient missing from
-        // the payload, and an autosave must not do that silently. Sending checks them all.
-        $currentids = array_column($message->recipients(), 'id');
-        $newids = array_values(array_diff(
-            array_map('intval', array_merge($params['data']['to'], $params['data']['cc'], $params['data']['bcc'])),
-            array_map('intval', $currentids),
-        ));
-        if (count(local\sender::reachable_ids($user, $course, $newids)) != count(array_unique($newids))) {
-            throw new exception('errorinvalidrecipients');
-        }
-        foreach (['to', 'cc', 'bcc'] as $rolename) {
-            if ($params['data'][$rolename]) {
-                $data->$rolename = user::get_many($params['data'][$rolename]);
+        // The whole decision under the lock: the draft may be open in another session, which can
+        // send it between the moment it is read here and the moment it is written.
+        message::with_draft_lock($params['messageid'], function (message $message) use ($user, $params): void {
+            if (!$user->can_edit_message($message)) {
+                throw new exception('errormessagenotfound', $message->id);
             }
-        }
-        $message->update($data);
 
-        event\draft_updated::create_from_message($message)->trigger();
+            $course = course::get($params['data']['courseid']);
+            if (!$user->can_use_mail($course)) {
+                throw new exception('errorcoursenotfound', $course->id);
+            }
+
+            $data = message_data::new($course, $user);
+            $data->subject = $params['data']['subject'];
+            $data->content = $params['data']['content'];
+            $data->format = $params['data']['format'];
+            $data->draftitemid = $params['data']['draftitemid'];
+            // A draft hands back the name and picture of every recipient it holds, so a user added
+            // now must be one the sender may mail in the course. Users already on the draft stay
+            // even if they are no longer reachable: update() drops every recipient missing from
+            // the payload, and an autosave must not do that silently. Sending checks them all.
+            $currentids = array_column($message->recipients(), 'id');
+            $newids = array_values(array_diff(
+                array_map('intval', array_merge($params['data']['to'], $params['data']['cc'], $params['data']['bcc'])),
+                array_map('intval', $currentids),
+            ));
+            if (count(local\sender::reachable_ids($user, $course, $newids)) != count(array_unique($newids))) {
+                throw new exception('errorinvalidrecipients');
+            }
+            foreach (['to', 'cc', 'bcc'] as $rolename) {
+                if ($params['data'][$rolename]) {
+                    $data->$rolename = user::get_many($params['data'][$rolename]);
+                }
+            }
+            $message->update($data);
+
+            event\draft_updated::create_from_message($message)->trigger();
+        });
 
         return null;
     }

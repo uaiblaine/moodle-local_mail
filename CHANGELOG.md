@@ -18,6 +18,66 @@
 - Release zips and GitHub downloads now carry `lang/pt_br`, with every other language in the
   repository: many sites install straight from GitHub. The package for the Moodle plugins
   directory stays English-only and is built apart.
+- **The navbar envelope asks for its count at most once a minute per browser tab**, version
+  2026122300. Every page used to send the request, which lists the user's courses on the server.
+  The next pages of the same tab now reuse the answer, kept in the session storage under the
+  user's id; the mailbox page drops it, so the badge is right again after reading. In another
+  tab it can be up to a minute old.
+- **The retention task is bounded by time, not by rows.** Each stage used to stop after 10,000
+  rows a night, about 5,000 delivered notifications, so a busy site fell further behind every
+  day. A stage now works for up to 30 minutes, each with its own time, and the task log says when
+  one stopped with work left.
+- The purge stage reads the messages in order once per run. It used to start again from the first
+  message of the site for every hundred it deleted. A thread nobody holds still goes in one run.
+- Searching mail by text looks for a name among the participants of each message of the user. The
+  database used to list first every message of the whole site with a matching participant.
+
+### Fixed
+
+- **A draft open in two sessions cannot rewrite, send twice or delete a sent message.** An
+  autosave that overlapped a send from another browser put its older text, time and recipients on
+  the message its recipients already had; two overlapping sends notified everybody twice; and
+  deleting the draft deleted the message for everybody. Saving, sending and deleting a draft now
+  take a lock on it and read it again before they decide. The mailbox says that the draft was sent
+  or deleted elsewhere and goes back to the list, where it used to repeat the error for ever.
+- **Emptying a course keeps its mail, and restoring over it does not double it.** Restoring or
+  importing with "Delete the contents of this course" deletes every file of the course, the
+  attachments of its mail among them, which core gives no way to prevent. The messages stay, as
+  before, but no longer announce attachments that are gone. When the backup carries user data
+  and the restore overwrites the course configuration, which is when Moodle reads its mail, a
+  message the course still holds is not inserted again, and gets its attachments back from the
+  backup unless it has been edited, sent or erased since, so a file its author took out of the
+  draft does not come back. The same holds for merging a backup into its own course.
+- **The recipient search no longer lists the members of a group that hides them.** In a group
+  with the visibility "Only see own membership", a member could list the others through the group
+  filter, or without one under separate groups. Such a group is not offered as a filter and its
+  members are not listed, except to whoever can view hidden groups. Mail to a member the sender
+  already knows, a reply for one, is still accepted under separate groups, as core lets them see
+  each other's profile.
+- **A student in no group can find the teachers in the composer** of a course with separate
+  groups. The send rule already allowed it, but the search refused before it looked.
+- The recipient search returns nobody for a role the user cannot view in the course. It used to
+  answer for any role id, managers assigned at the site among them.
+- **The message list withholds the draft recipients that opening the draft withholds.** 2.18.2
+  hid their names in the draft only. A search by the name of such a recipient does not find the
+  draft either.
+- **Searching for a name with a hyphen, an apostrophe or a dot finds it** ("Ana-Maria",
+  "Sant'Ana"), in the search box and in From and To. A search made only of punctuation no longer
+  lists every message.
+- **Notifications of new mail use the language and the time zone of their recipient.** They were
+  written with the sender's.
+- **An update taken back out of the trash stays out.** The retention task used to move it to the
+  trash again the next night. The time it was restored is kept in `timedeleted`, whose privacy
+  description says so. Updates restored before this version carry no such mark.
+- The retention task checks each message again just before it acts on it: one starred, labelled
+  or answered after its batch was read is kept.
+- **Mail sent by a deleted account is purged once every recipient has removed it.** The sender's
+  own copy used to hold it for ever. Deleting an account now lets go of what it sent, and the
+  upgrade does it for the accounts already deleted: one statement over
+  `local_mail_message_users`, which can take a while on a large site. Recipients keep their mail.
+- A failure while the mail of a deleted user or course is removed no longer leaves a database
+  transaction open, which silently discarded what the same process did afterwards. A draft whose
+  course no longer exists is removed with its author instead of causing that failure.
 
 ## [2.18.3] - 2026-10-29
 

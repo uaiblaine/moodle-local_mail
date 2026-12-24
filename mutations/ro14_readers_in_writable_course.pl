@@ -1,1 +1,1 @@
-s/if \(\$message->draft && !\$user->can_use_mail\(\$course\)\) \{/if (\$message->draft) {/;
+s/\$search->readers = !\$author->can_use_mail\(\$course\);/\$search->readers = true;/;

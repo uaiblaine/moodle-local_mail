@@ -22,10 +22,76 @@
  */
 
 import Ajax from 'core/ajax';
+import SessionStorage from 'core/sessionstorage';
 
-export const init = () => {
+/** @var {number} How long a count is reused by the next pages of the same tab, in milliseconds. */
+const LIFETIME = 60000;
+
+/**
+ * Returns the storage key of the count of a user.
+ *
+ * The id is part of it because the storage belongs to the tab: the next person to log in there,
+ * or an administrator logged in as somebody else, must not see another user's count.
+ *
+ * @param {number} userid ID of the current user.
+ * @return {string}
+ */
+const storageKey = (userid) => `local_mail/navbar/${userid}`;
+
+/**
+ * Returns the count stored by a recent page.
+ *
+ * @param {number} userid ID of the current user.
+ * @return {number|null} Number of unread messages, or null if there is no recent count.
+ */
+const storedCount = (userid) => {
+    try {
+        const {count, time} = JSON.parse(SessionStorage.get(storageKey(userid)) || '{}');
+        const age = Date.now() - time;
+        return Number.isInteger(count) && age >= 0 && age < LIFETIME ? count : null;
+    } catch (error) {
+        return null;
+    }
+};
+
+/**
+ * Shows a count in the badge, which is hidden for zero.
+ *
+ * @param {HTMLElement} badge Element of the badge.
+ * @param {number} count Number of unread messages.
+ */
+const showCount = (badge, count) => {
+    if (count > 0) {
+        badge.textContent = new Intl.NumberFormat().format(count);
+        badge.hidden = false;
+    }
+};
+
+/**
+ * Drops the stored count, on the mailbox page.
+ *
+ * Messages are read there, and the page the user goes to next would show the old count.
+ *
+ * @param {number} userid ID of the current user.
+ */
+export const forget = (userid) => {
+    SessionStorage.set(storageKey(userid), '');
+};
+
+/**
+ * Fills the badge, from a recent count or from the server.
+ *
+ * @param {number} userid ID of the current user.
+ */
+export const init = (userid) => {
     const badge = document.querySelector('#local-mail-navbar .local-mail-navbar-count');
     if (!badge) {
+        return;
+    }
+
+    const stored = storedCount(userid);
+    if (stored !== null) {
+        showCount(badge, stored);
         return;
     }
 
@@ -47,10 +113,8 @@ export const init = () => {
     };
 
     Ajax.call([request])[0].then((count) => {
-        if (count > 0) {
-            badge.textContent = new Intl.NumberFormat().format(count);
-            badge.hidden = false;
-        }
+        SessionStorage.set(storageKey(userid), JSON.stringify({count, time: Date.now()}));
+        showCount(badge, count);
         return count;
     }).catch(() => {
         // Leave the badge hidden on failure; core/ajax already logs the error.

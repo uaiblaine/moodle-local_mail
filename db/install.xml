@@ -88,7 +88,7 @@
         <FIELD NAME="starred" TYPE="int" LENGTH="1" NOTNULL="true" SEQUENCE="false"/>
         <FIELD NAME="deleted" TYPE="int" LENGTH="1" NOTNULL="true" SEQUENCE="false"/>
         <FIELD NAME="category" TYPE="int" LENGTH="1" NOTNULL="true" SEQUENCE="false" COMMENT="Denormalized category of the message: 0 primary, 1 updates. Deliberately has no default, so that a write site that forgets it fails loudly instead of silently storing 0."/>
-        <FIELD NAME="timedeleted" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false" COMMENT="Timestamp when this user moved the message to the trash, or 0 if it is not in the trash."/>
+        <FIELD NAME="timedeleted" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false" COMMENT="Timestamp when this user moved the message to the trash, or 0 if it is not in the trash. For generated mail with deleted = 0, a value is the timestamp when the user took it back out of the trash, which exempts it from the retention policy."/>
       </FIELDS>
       <KEYS>
         <KEY NAME="primary" TYPE="primary" FIELDS="id"/>

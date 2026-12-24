@@ -182,9 +182,13 @@ class label {
         global $DB;
 
         $transaction = $DB->start_delegated_transaction();
-        $DB->delete_records('local_mail_labels', ['id' => $this->id]);
-        $DB->delete_records('local_mail_message_labels', ['labelid' => $this->id]);
-        $transaction->allow_commit();
+        try {
+            $DB->delete_records('local_mail_labels', ['id' => $this->id]);
+            $DB->delete_records('local_mail_message_labels', ['labelid' => $this->id]);
+            $transaction->allow_commit();
+        } catch (\Throwable $e) {
+            $transaction->rollback($e);
+        }
 
         self::cache()->purge();
     }

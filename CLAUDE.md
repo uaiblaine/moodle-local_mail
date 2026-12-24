@@ -128,10 +128,45 @@ message.** `$fulldelete` requires `$this->draft`, so a sent message every
 participant set to `DELETED_FOREVER` keeps its row, every per-user row and all
 its attachment bytes. Physical removal of a sent message happens in exactly two
 other places: `delete_course_data()` on course deletion, and `message::purge()`,
-which the retention task calls once every participant has let go. Both work in
+which the retention task calls once every participant has let go (the observer of
+a deleted user also calls it, for that user's drafts). Both work in
 raw SQL over ids and build no message object, because `get_many()` resolves each
 message's course and throws when one has gone — which is the state some of those
 rows are in.
+
+**A draft is written under its lock.** The same draft can be open in two sessions,
+which the session lock does not serialise. Every door that saves, sends or
+deletes one (`external::update_message()`, `local\sender::send()`,
+`external::set_deleted()`, `external::empty_trash()`) goes through
+`message::with_draft_lock()` and acts on the message that hands it, never on the
+object the request read before. The model refuses a stale object by itself
+(`require_stored_draft()`), which is a check without the lock. The refusal is
+`errormessagenotfound`, and the client takes that code, while a draft is open, as
+"sent or deleted elsewhere".
+
+**Emptying a course keeps its mail.** `course_content_deleted` only zeroes the
+attachment counts whose files core has deleted; it never deletes a message,
+because nothing could bring one back when the backup has no users. Restoring
+over the same course maps the messages it still holds to themselves. An id
+identifies a message only on the same site. Such a message gets its files back only
+while its `time` is the one in the backup: `update()` and `send()` write it, so a
+message written since may have lost a file because its author took it out.
+
+**`timedeleted` with `deleted = 0` marks a restored update.** `set_deleted()` leaves
+the time there when generated mail comes out of the trash, and the stage that
+trashes old updates spares any row that has it. A new writer of `deleted = 0`
+has to decide which of the two it means.
+
+**The retention queries walk by id, with no index of their own.** One on
+`local_mail_message_users` would cost every send and every state change, so it
+needs an `EXPLAIN` on a large site first.
+
+**`user_search` answers two questions.** Whom a user may mail, for people already
+named (a send, a draft, a profile), and whom the composer may list
+(`$listing = true`), which leaves out people known only through a group that
+hides its members. A new caller that lists people who were not named has to set
+it. `nameable_recipients()` is the one rule for naming the recipients of a draft,
+in both responses and in the search by name.
 
 **`DELETED_CONTENT` (3) is not a fourth per-user state.** Its assert requires
 `ROLE_FROM`: it is the sender's global content erase, blanking subject/content
@@ -162,7 +197,8 @@ anything hidden from a user remains readable through any descendant reply.
 **Three separate unread counters, not one code path.** The sidebar Inbox badge
 sums `course.unread` from `get_courses`' `count_per_course()` sweep; label
 badges come from `count_per_label()`; the site-wide navbar envelope is its own
-hardcoded `count_messages` call in `amd/src/navbar.js`. They must move
+hardcoded `count_messages` call in `amd/src/navbar.js`, kept for a minute in the
+tab's session storage and dropped by the mailbox page. They must move
 together or the badge disagrees with the list. Note `count_per_course` selects
 `courseid` first and `get_records_sql` keys on the first column, so adding a
 second `GROUP BY` dimension silently overwrites rows — copy `count_per_label`'s

@@ -144,4 +144,159 @@ final class observer_test extends test\testcase {
         self::assert_record_count(1, 'message_users', ['messageid' => $received->id, 'userid' => $user3->id]);
         self::assert_record_count(1, 'message_users', ['messageid' => $otherdraft->id, 'userid' => $user3->id]);
     }
+
+    public function test_course_content_deleted(): void {
+        global $CFG;
+        require_once("$CFG->dirroot/backup/util/includes/restore_includes.php");
+
+        $generator = self::getDataGenerator();
+        $user1 = new user($generator->create_user());
+        $user2 = new user($generator->create_user());
+        $messages = [];
+        foreach (['emptied', 'enrolmentskept', 'other'] as $name) {
+            $course = new course($generator->create_course());
+            $data = message_data::new($course, $user1);
+            $data->to = [$user2];
+            $data->subject = "Subject $name";
+            self::create_draft_file($data->draftitemid, 'file.txt', 'File');
+            $messages[$name] = message::create($data);
+            $messages[$name]->send(time());
+        }
+
+        \restore_dbops::delete_course_content($messages['emptied']->course->id);
+        \restore_dbops::delete_course_content(
+            $messages['enrolmentskept']->course->id,
+            ['keep_roles_and_enrolments' => 1, 'keep_groups_and_groupings' => 1],
+        );
+
+        // The mail stays for its participants and no longer announces the file core deleted.
+        $message = message::get($messages['emptied']->id);
+        self::assertEquals('Subject emptied', $message->subject);
+        self::assertTrue($message->has_recipient($user2));
+        self::assertSame(0, $message->attachments);
+        self::assert_attachments([], $message);
+
+        // The controls: a course whose files core kept, and a course nobody emptied.
+        foreach (['enrolmentskept', 'other'] as $name) {
+            $message = message::get($messages[$name]->id);
+            self::assertSame(1, $message->attachments, $name);
+            self::assert_attachments(['file.txt' => 'File'], $message);
+        }
+    }
+
+    public function test_user_deleted_lets_go_of_sent_messages(): void {
+        global $DB;
+
+        $generator = self::getDataGenerator();
+        $course = new course($generator->create_course());
+        $user1 = new user($generator->create_user());
+        $user2 = new user($generator->create_user());
+        $messages = [];
+        foreach (['held', 'erased'] as $name) {
+            $data = message_data::new($course, $user1);
+            $data->to = [$user2];
+            $data->subject = $name;
+            $messages[$name] = message::create($data);
+            $messages[$name]->send(time());
+        }
+        $messages['erased']->set_deleted($user1, message::DELETED_CONTENT);
+        $data = message_data::new($course, $user2);
+        $data->to = [$user1];
+        $data->subject = 'Of somebody else';
+        $other = message::create($data);
+        $other->send(time());
+
+        delete_user($DB->get_record('user', ['id' => $user1->id]));
+
+        $deleted = fn(message $message, user $user): int => (int) $DB->get_field(
+            'local_mail_message_users',
+            'deleted',
+            ['messageid' => $message->id, 'userid' => $user->id],
+            MUST_EXIST
+        );
+        self::assertSame(message::DELETED_FOREVER, $deleted($messages['held'], $user1));
+        // An erasure is not undone, the recipient keeps the message, other senders are untouched.
+        self::assertSame(message::DELETED_CONTENT, $deleted($messages['erased'], $user1));
+        self::assertSame(message::NOT_DELETED, $deleted($messages['held'], $user2));
+        self::assertSame(message::NOT_DELETED, $deleted($other, $user2));
+        self::assertEquals('held', message::get($messages['held']->id)->subject);
+    }
+
+    public function test_user_deleted_with_a_draft_whose_course_is_gone(): void {
+        global $DB;
+
+        // PHPUnit's own transaction would hide one left open, and hold the event back.
+        $this->preventResetByRollback();
+
+        $generator = self::getDataGenerator();
+        $course = new course($generator->create_course());
+        $user1 = new user($generator->create_user());
+        $user2 = new user($generator->create_user());
+        $data = message_data::new($course, $user1);
+        $data->to = [$user2];
+        $draft = message::create($data);
+        $label = label::create($user1, 'Label');
+        $DB->delete_records('course', ['id' => $course->id]);
+        self::assertFalse($DB->is_transaction_started());
+
+        delete_user($DB->get_record('user', ['id' => $user1->id]));
+
+        self::assertFalse($DB->is_transaction_started());
+        self::assert_record_count(0, 'messages', ['id' => $draft->id]);
+        self::assert_record_count(0, 'message_users', ['messageid' => $draft->id]);
+        self::assertFalse($DB->record_exists('local_mail_labels', ['id' => $label->id]));
+    }
+
+    public function test_user_deleted_failure_leaves_no_open_transaction(): void {
+        global $DB;
+
+        $this->preventResetByRollback();
+
+        $generator = self::getDataGenerator();
+        $course = new course($generator->create_course());
+        $user1 = new user($generator->create_user());
+        $user2 = new user($generator->create_user());
+        $data = message_data::new($course, $user1);
+        $data->to = [$user2];
+        $data->subject = 'Subject';
+        $message = message::create($data);
+        $message->send(time());
+        label::create($user2, 'Label');
+        $record = $DB->get_record('user', ['id' => $user2->id]);
+
+        // The table of the last step is missing, so the clean-up fails once the others are done.
+        $dbman = $DB->get_manager();
+        $errorlog = ini_set('error_log', make_request_directory() . '/error.log');
+        $dbman->rename_table(new \xmldb_table('local_mail_labels'), 'local_mail_labels_away');
+        try {
+            $result = delete_user($record);
+            $open = $DB->is_transaction_started();
+        } finally {
+            if ($DB->is_transaction_started()) {
+                $DB->force_transaction_rollback();
+            }
+            $dbman->rename_table(new \xmldb_table('local_mail_labels_away'), 'local_mail_labels');
+            $log = (string) @file_get_contents(ini_get('error_log'));
+            ini_set('error_log', $errorlog);
+        }
+
+        // Core went on and the event manager reported the exception, which production drops.
+        $this->assertDebuggingCalled();
+        self::assertTrue($result);
+        self::assertFalse($open);
+        self::assertStringContainsString("the mail of the deleted user $user2->id was not removed", $log);
+        self::assertEquals(1, $DB->get_field('user', 'deleted', ['id' => $user2->id]));
+        self::assertTrue($DB->record_exists('local_mail_labels', ['userid' => $user2->id]));
+        self::assert_record_count(1, 'message_users', ['messageid' => $message->id, 'userid' => $user2->id]);
+
+        // The control: the same clean-up without the failure.
+        observer::user_deleted(\core\event\user_deleted::create([
+            'objectid' => $user2->id,
+            'relateduserid' => $user2->id,
+            'context' => \context_system::instance(),
+            'other' => ['username' => 'u', 'email' => 'e', 'idnumber' => '', 'picture' => 0, 'mnethostid' => 1],
+        ]));
+        self::assertFalse($DB->record_exists('local_mail_labels', ['userid' => $user2->id]));
+        self::assert_record_count(0, 'message_users', ['messageid' => $message->id, 'userid' => $user2->id]);
+    }
 }

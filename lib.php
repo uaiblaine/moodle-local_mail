@@ -103,12 +103,13 @@ function local_mail_pluginfile(
  * Renders the navigation bar envelope icon with an asynchronous unread-count badge.
  *
  * The badge is filled in by the `local_mail/navbar` AMD module, which calls the
- * existing `local_mail_count_messages` web service. The icon is a direct link to
+ * existing `local_mail_count_messages` web service and keeps the count for the pages
+ * of the next minute; the mailbox page drops it. The icon is a direct link to
  * the inbox; no popover is opened on click.
  *
  * The "Send mail" entry points on the course profile and the participants page are
  * not loaded here but only on those pages ({@see \local_mail\hook_callbacks}), so
- * the navbar stays a link plus one count request.
+ * the navbar stays a link plus at most one count request a minute.
  *
  * @param renderer_base $renderer
  * @return string The HTML
@@ -133,9 +134,7 @@ function local_mail_render_navbar_output(\renderer_base $renderer) {
         'showcount' => !$ismailpage,
     ]);
 
-    if (!$ismailpage) {
-        $PAGE->requires->js_call_amd('local_mail/navbar', 'init');
-    }
+    $PAGE->requires->js_call_amd('local_mail/navbar', $ismailpage ? 'forget' : 'init', [$user->id]);
 
     return $output;
 }

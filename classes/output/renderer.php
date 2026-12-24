@@ -117,11 +117,13 @@ class renderer extends \plugin_renderer_base {
      * @param int $time Unix timestamp.
      * @param bool $full Return full date and time.
      * @param ?int $now Unix timestamp to use as "now" time.
+     * @param ?string $timezone Name of the time zone, or null for the one of the current user.
      * @return string
      */
-    public function formatted_time(int $time, $full = false, $now = null): string {
+    public function formatted_time(int $time, $full = false, $now = null, ?string $timezone = null): string {
         $now = $now ?? time();
-        $tz = new  \DateTimeZone(\core_date::get_user_timezone());
+        $timezone = $timezone ?? \core_date::get_user_timezone();
+        $tz = new  \DateTimeZone($timezone);
 
         $today = new \DateTime();
         $today->setTimezone($tz);
@@ -135,26 +137,65 @@ class renderer extends \plugin_renderer_base {
         $year->setTime(0, 0, 0);
 
         if ($full) {
-            return  userdate($time, get_string('strftimedatetime', 'langconfig'));
+            return  userdate($time, get_string('strftimedatetime', 'langconfig'), $timezone);
         } else if ($time > $now) {
-            return userdate($time, get_string('strftimedatefullshort', 'langconfig'));
+            return userdate($time, get_string('strftimedatefullshort', 'langconfig'), $timezone);
         } else if ($time >= $today->getTimestamp()) {
-            return userdate($time, get_string('strftimetime', 'langconfig'));
+            return userdate($time, get_string('strftimetime', 'langconfig'), $timezone);
         } else if ($time >= $year->getTimestamp()) {
-            return userdate($time, get_string('strftimedateshortmonthabbr', 'langconfig'));
+            return userdate($time, get_string('strftimedateshortmonthabbr', 'langconfig'), $timezone);
         } else {
-            return userdate($time, get_string('strftimedatefullshort', 'langconfig'));
+            return userdate($time, get_string('strftimedatefullshort', 'langconfig'), $timezone);
         }
     }
 
     /**
-     * Returns the notification for a recipient of a message.
+     * Returns the language and time zone of users, for the notifications written to them.
+     *
+     * @param int[] $userids IDs of the users.
+     * @return \stdClass[] Records with the fields id, lang and timezone, indexed by user ID.
+     */
+    public static function recipient_locales(array $userids): array {
+        global $DB;
+
+        return $DB->get_records_list('user', 'id', $userids, '', 'id, lang, timezone');
+    }
+
+    /**
+     * Returns the notification for a recipient of a message, in their language and time zone.
      *
      * @param message $message Message.
      * @param user $recipient Recipient.
+     * @param ?\stdClass $locale Record of the recipient from {@see self::recipient_locales()}, for a
+     *     caller that notifies many, or null to read it here.
      * @return \core\message\message
      */
-    public function notification(message $message, user $recipient): \core\message\message {
+    public function notification(message $message, user $recipient, ?\stdClass $locale = null): \core\message\message {
+        global $CFG;
+
+        $locale = $locale ?? self::recipient_locales([$recipient->id])[$recipient->id] ?? new \stdClass();
+        $lang = $locale->lang ?? '';
+        if ($lang === '' || !get_string_manager()->translation_exists($lang, false)) {
+            $lang = $CFG->lang;
+        }
+
+        $previouslang = force_current_language($lang);
+        try {
+            return $this->localised_notification($message, $recipient, \core_date::get_user_timezone($locale));
+        } finally {
+            force_current_language($previouslang);
+        }
+    }
+
+    /**
+     * Returns the notification for a recipient of a message, in the current language.
+     *
+     * @param message $message Message.
+     * @param user $recipient Recipient.
+     * @param string $timezone Name of the time zone of the recipient.
+     * @return \core\message\message
+     */
+    private function localised_notification(message $message, user $recipient, string $timezone): \core\message\message {
         global $CFG, $SITE;
 
         assert(!$message->draft);
@@ -192,7 +233,7 @@ class renderer extends \plugin_renderer_base {
         $notification->fullmessage = $this->render_from_template('local_mail/notification_text', [
             'coursename' => $coursename,
             'sendername' => $sender->fullname(),
-            'date' => $this->formatted_time($message->time, true),
+            'date' => $this->formatted_time($message->time, true, null, $timezone),
             'subject' => $message->subject,
             'content' => format_text_email($content, FORMAT_HTML),
             'hasattachments' => count($attachments) > 0,
@@ -205,7 +246,7 @@ class renderer extends \plugin_renderer_base {
             'courseurl' => $course->url(),
             'sendername' => $sender->fullname(),
             'senderurl' => $sender->profile_url($course),
-            'date' => $this->formatted_time($message->time, true),
+            'date' => $this->formatted_time($message->time, true, null, $timezone),
             'subject' => $message->subject,
             'content' => $content,
             'hasattachments' => count($attachments) > 0,

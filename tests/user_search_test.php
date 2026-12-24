@@ -133,4 +133,56 @@ final class user_search_test extends test\testcase {
             array_keys($search->get())
         );
     }
+
+    public function test_group_whose_members_only_see_their_own_membership(): void {
+        foreach ([VISIBLEGROUPS, SEPARATEGROUPS] as $groupmode) {
+            ['course' => $course, 'users' => $u] = self::generate_groups_data($groupmode);
+            $generator = self::getDataGenerator();
+            $groups = [];
+            foreach (['own' => GROUPS_VISIBILITY_OWN, 'members' => GROUPS_VISIBILITY_MEMBERS] as $name => $visibility) {
+                $groups[$name] = $generator->create_group(['courseid' => $course->id, 'visibility' => $visibility]);
+                foreach (['studentb', 'studentnone'] as $member) {
+                    $generator->create_group_member(['userid' => $u[$member]->id, 'groupid' => $groups[$name]->id]);
+                }
+            }
+            $find = function (user $user, int $groupid) use ($course, $u): bool {
+                $search = new user_search($user, $course);
+                $search->groupid = $groupid;
+                return isset($search->get()[$u['studentb']->id]);
+            };
+
+            // A member is not told who else is in the first group, and is in the second one.
+            self::assertFalse($find($u['studentnone'], $groups['own']->id), $groupmode);
+            self::assertTrue($find($u['studentnone'], $groups['members']->id), $groupmode);
+            // Whoever sees hidden groups filters by either; a student in neither, by none.
+            self::assertTrue($find($u['teacher'], $groups['own']->id), $groupmode);
+            self::assertFalse($find($u['studenta1'], $groups['members']->id), $groupmode);
+        }
+    }
+
+    public function test_listing_leaves_out_who_only_shares_such_a_group(): void {
+        ['course' => $course, 'users' => $u] = self::generate_groups_data();
+        $generator = self::getDataGenerator();
+        $group = $generator->create_group(['courseid' => $course->id, 'visibility' => GROUPS_VISIBILITY_OWN]);
+        foreach (['studenta1', 'studentnone', 'tutora'] as $name) {
+            $generator->create_group_member(['userid' => $u[$name]->id, 'groupid' => $group->id]);
+        }
+
+        $search = new user_search($u['studentnone'], $course);
+        // Named by the sender, as in a reply, they can be mailed, as core lets them see the profile.
+        self::assertEqualsCanonicalizing(
+            [$u['studenta1']->id, $u['tutora']->id, $u['teacher']->id],
+            array_keys($search->get()),
+        );
+        $search->listing = true;
+        self::assertEquals([$u['teacher']->id], array_keys($search->get()));
+
+        // Another shared group still puts them in reach.
+        $search = new user_search($u['studenta1'], $course);
+        $search->listing = true;
+        self::assertEqualsCanonicalizing(
+            [$u['studenta2']->id, $u['tutora']->id, $u['teacher']->id],
+            array_keys($search->get()),
+        );
+    }
 }

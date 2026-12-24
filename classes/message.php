@@ -220,19 +220,51 @@ class message {
 
         $transaction = $DB->start_delegated_transaction();
 
-        $DB->delete_records('local_mail_message_labels', ['courseid' => $context->instanceid]);
+        try {
+            $DB->delete_records('local_mail_message_labels', ['courseid' => $context->instanceid]);
 
-        $DB->delete_records('local_mail_message_users', ['courseid' => $context->instanceid]);
+            $DB->delete_records('local_mail_message_users', ['courseid' => $context->instanceid]);
 
-        $select = 'messageid IN (SELECT id FROM {local_mail_messages} WHERE courseid = :courseid)';
-        $DB->delete_records_select('local_mail_message_refs', $select, ['courseid' => $context->instanceid]);
+            $select = 'messageid IN (SELECT id FROM {local_mail_messages} WHERE courseid = :courseid)';
+            $DB->delete_records_select('local_mail_message_refs', $select, ['courseid' => $context->instanceid]);
 
-        $DB->delete_records('local_mail_messages', ['courseid' => $context->instanceid]);
+            $DB->delete_records('local_mail_messages', ['courseid' => $context->instanceid]);
 
-        $transaction->allow_commit();
+            $transaction->allow_commit();
+        } catch (\Throwable $e) {
+            // Called from an event observer, whose exceptions core swallows: a transaction left
+            // open there would discard everything the process writes afterwards.
+            $transaction->rollback($e);
+        }
 
         $fs = get_file_storage();
         $fs->delete_area_files($context->id, 'local_mail');
+    }
+
+    /**
+     * Stops messages of a course from announcing attachments whose files are gone.
+     *
+     * Emptying a course (a restore or an import that deletes its contents first) deletes every
+     * file of its context and leaves the plugin's rows. The messages are correspondence between
+     * people and stay; only the count is set to what is there, which is none.
+     *
+     * @param \context_course $context Context of the course.
+     */
+    public static function clear_lost_attachments(\context_course $context): void {
+        global $DB;
+
+        $select = "courseid = :courseid AND attachments > 0 AND NOT EXISTS (
+                       SELECT 1
+                         FROM {files} f
+                        WHERE f.contextid = :contextid AND f.component = :component AND f.filearea = :filearea
+                              AND f.itemid = {local_mail_messages}.id AND f.filename <> :directory)";
+        $DB->set_field_select('local_mail_messages', 'attachments', 0, $select, [
+            'courseid' => $context->instanceid,
+            'contextid' => $context->id,
+            'component' => 'local_mail',
+            'filearea' => 'message',
+            'directory' => '.',
+        ]);
     }
 
     /**
@@ -263,9 +295,40 @@ class message {
         }
 
         $transaction = $DB->start_delegated_transaction();
-        $DB->delete_records_select('local_mail_message_labels', $labelselect, $params);
-        $DB->delete_records_select('local_mail_message_users', $userselect, $params);
-        $transaction->allow_commit();
+        try {
+            $DB->delete_records_select('local_mail_message_labels', $labelselect, $params);
+            $DB->delete_records_select('local_mail_message_users', $userselect, $params);
+            $transaction->allow_commit();
+        } catch (\Throwable $e) {
+            $transaction->rollback($e);
+        }
+    }
+
+    /**
+     * Lets go of every message a user sent, as if they had deleted each one forever.
+     *
+     * For a deleted account, which can no longer do it: while the sender's row holds the message,
+     * the retention policy never purges it, even once every recipient has removed it. The
+     * recipients keep the message, which depends on their own rows, and an erasure request still
+     * reaches its content. A row at DELETED_CONTENT is an erasure already and stays.
+     *
+     * One statement over the user's rows, never set_deleted() per message: a teacher can be the
+     * sender of hundreds of thousands of notifications.
+     *
+     * @param int $userid ID of the user.
+     */
+    public static function release_sent_messages(int $userid): void {
+        global $DB;
+
+        $sql = 'UPDATE {local_mail_message_users}'
+            . ' SET deleted = :deletedforever1, unread = 0, starred = 0'
+            . ' WHERE userid = :userid AND role = :role AND draft = 0 AND deleted < :deletedforever2';
+        $DB->execute($sql, [
+            'deletedforever1' => self::DELETED_FOREVER,
+            'deletedforever2' => self::DELETED_FOREVER,
+            'userid' => $userid,
+            'role' => self::ROLE_FROM,
+        ]);
     }
 
     /**
@@ -316,22 +379,26 @@ class message {
 
         $transaction = $DB->start_delegated_transaction();
 
-        $DB->delete_records_select('local_mail_message_labels', "messageid $sqlid", $params);
-        $DB->delete_records_select('local_mail_message_users', "messageid $sqlid", $params);
+        try {
+            $DB->delete_records_select('local_mail_message_labels', "messageid $sqlid", $params);
+            $DB->delete_records_select('local_mail_message_users', "messageid $sqlid", $params);
 
-        /*
-         * References in both directions. set_deleted() only ever clears the first, which
-         * is correct there because it physically deletes drafts alone and a draft can
-         * never be the target of a reference. A sent message can, so leaving the other
-         * direction would strand rows pointing at nothing.
-         */
-        $DB->delete_records_select('local_mail_message_refs', "messageid $sqlid", $params);
-        $DB->delete_records_select('local_mail_message_refs', "reference $sqlid", $params);
+            /*
+             * References in both directions. set_deleted() only ever clears the first, which
+             * is correct there because it physically deletes drafts alone and a draft can
+             * never be the target of a reference. A sent message can, so leaving the other
+             * direction would strand rows pointing at nothing.
+             */
+            $DB->delete_records_select('local_mail_message_refs', "messageid $sqlid", $params);
+            $DB->delete_records_select('local_mail_message_refs', "reference $sqlid", $params);
 
-        $count = $DB->count_records_select('local_mail_messages', "id $sqlid", $params);
-        $DB->delete_records_select('local_mail_messages', "id $sqlid", $params);
+            $count = $DB->count_records_select('local_mail_messages', "id $sqlid", $params);
+            $DB->delete_records_select('local_mail_messages', "id $sqlid", $params);
 
-        $transaction->allow_commit();
+            $transaction->allow_commit();
+        } catch (\Throwable $e) {
+            $transaction->rollback($e);
+        }
 
         // After the transaction, in case it is rolled back, as set_deleted() also does.
         foreach ($areas as $area) {
@@ -414,6 +481,49 @@ class message {
         uasort($messages, fn ($a, $b) => $a->time == $b->time ? $b->id - $a->id : $b->time - $a->time);
 
         return $messages;
+    }
+
+    /**
+     * Runs an operation on a draft while no other session can send, change or delete it.
+     *
+     * The same draft can be open in two sessions, which the session lock does not serialise. The
+     * operation receives the draft as it is stored once the lock is held, so it decides on that
+     * and not on what the request had read before: it checks again that the user may act on it.
+     * The lock is released after the operation, whose transaction has been committed by then.
+     *
+     * @param int $id ID of the draft.
+     * @param callable $operation Operation, called with the message as its only argument.
+     * @return mixed What the operation returns.
+     * @throws exception If the message does not exist.
+     * @throws \moodle_exception If another session holds the draft for too long.
+     */
+    public static function with_draft_lock(int $id, callable $operation): mixed {
+        $lock = \core\lock\lock_config::get_lock_factory('local_mail_draft')->get_lock((string) $id, 10);
+        if (!$lock) {
+            throw new \moodle_exception('locktimeout');
+        }
+
+        try {
+            return $operation(self::get($id));
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Refuses to go on unless the message is still a draft in the database.
+     *
+     * The object may have been read before another session sent or deleted the draft, and
+     * writing it then would rewrite, or delete, mail its recipients already hold.
+     *
+     * @throws exception If the message is not a draft any more.
+     */
+    private function require_stored_draft(): void {
+        global $DB;
+
+        if (!$DB->record_exists('local_mail_messages', ['id' => $this->id, 'draft' => 1])) {
+            throw new exception('errormessagenotfound', $this->id);
+        }
     }
 
     /**
@@ -610,6 +720,7 @@ class message {
      * Sends the message.
      *
      * @param int $time Timestamp.
+     * @throws exception If the message is not a draft any more.
      */
     public function send(int $time): void {
         global $DB;
@@ -617,6 +728,8 @@ class message {
         assert($this->draft);
         assert(\core_text::strlen($this->subject) > 0);
         assert(count($this->roles) >= 2);
+
+        $this->require_stored_draft();
 
         $transaction = $DB->start_delegated_transaction();
 
@@ -661,6 +774,7 @@ class message {
      *
      * @param user $user User.
      * @param int $status New deleted status.
+     * @throws exception If the status deletes a draft that is not a draft any more.
      */
     public function set_deleted(user $user, int $status): void {
         global $DB;
@@ -681,6 +795,10 @@ class message {
         $fulldelete = $this->draft && $status >= self::DELETED_FOREVER;
         $resetcontent = $fulldelete || $status == self::DELETED_CONTENT;
         $resetmetadata = $fulldelete || $status >= self::DELETED_FOREVER;
+
+        if ($fulldelete) {
+            $this->require_stored_draft();
+        }
 
         $transaction = $DB->start_delegated_transaction();
 
@@ -719,11 +837,17 @@ class message {
                 $DB->execute($sql, $params);
             } else {
                 /*
-                 * Stamp when the message entered the trash, and clear the stamp when it
-                 * leaves. The retention sweep reads this rather than the message time,
-                 * which is the send time: without it a message would be purged on the age
-                 * of its content instead of on how long it has been in the trash.
+                 * Stamp when the message entered the trash. The retention sweep reads this
+                 * rather than the message time, which is the send time: without it a message
+                 * would be purged on the age of its content instead of on how long it has been
+                 * in the trash.
+                 *
+                 * The stamp is cleared when the message leaves the trash, except for generated
+                 * mail, whose row records when it was taken back: the sweep that moves old
+                 * updates to the trash reads the send time, and without this trace of the
+                 * user's decision it would trash the message again the next night.
                  */
+                $restored = !$this->draft && $this->category() == self::CATEGORY_UPDATES;
                 $sql = 'UPDATE {local_mail_message_users}'
                     . ' SET deleted = :deleted, timedeleted = :timedeleted'
                     . ' WHERE messageid = :messageid AND userid = :userid';
@@ -731,7 +855,7 @@ class message {
                     'messageid' => $this->id,
                     'userid' => $user->id,
                     'deleted' => $status,
-                    'timedeleted' => $status == self::DELETED ? time() : 0,
+                    'timedeleted' => $status == self::DELETED || $restored ? time() : 0,
                 ];
                 $DB->execute($sql, $params);
             }
@@ -914,11 +1038,14 @@ class message {
      * Updates the message.
      *
      * @param message_data $data Message data.
+     * @throws exception If the message is not a draft any more.
      */
     public function update(message_data $data): void {
         global $DB;
 
         assert($this->draft);
+
+        $this->require_stored_draft();
 
         $transaction = $DB->start_delegated_transaction();
 

@@ -1052,4 +1052,62 @@ final class message_test extends test\testcase {
         $fs = get_file_storage();
         self::assertEmpty($fs->get_area_files($course2->get_context()->id, 'local_mail', 'message', $reply->id));
     }
+
+    public function test_a_stale_draft_is_neither_sent_nor_updated_nor_deleted(): void {
+        $generator = self::getDataGenerator();
+        $course = new course($generator->create_course());
+        $user1 = new user($generator->create_user());
+        $user2 = new user($generator->create_user());
+        $data = message_data::new($course, $user1);
+        $data->to = [$user2];
+        $data->subject = 'Sent text';
+        $draft = message::create($data);
+        $stale = message::get($draft->id);
+        $draft->send(1000);
+
+        $data->to = [];
+        $data->subject = 'Older text';
+        $writes = [
+            'update' => fn() => $stale->update($data),
+            'send' => fn() => $stale->send(2000),
+            'delete' => fn() => $stale->set_deleted($user1, message::DELETED_FOREVER),
+        ];
+        foreach ($writes as $name => $write) {
+            try {
+                $write();
+                self::fail("No exception from: $name");
+            } catch (exception $e) {
+                self::assertEquals('errormessagenotfound', $e->errorcode, $name);
+            }
+            $message = message::get($draft->id);
+            self::assertEquals('Sent text', $message->subject, $name);
+            self::assertEquals(1000, $message->time, $name);
+            self::assertTrue($message->has_recipient($user2), $name);
+        }
+    }
+
+    public function test_leaving_the_trash_is_recorded_for_generated_mail_only(): void {
+        global $DB;
+
+        $generator = self::getDataGenerator();
+        $course = new course($generator->create_course());
+        $user1 = new user($generator->create_user());
+        $user2 = new user($generator->create_user());
+        foreach (['mod_forum' => true, '' => false] as $component => $recorded) {
+            $data = message_data::new($course, $user1);
+            $data->to = [$user2];
+            $data->subject = 'Subject';
+            $data->component = $component ?: null;
+            $message = message::create($data);
+            $message->send(time());
+
+            $message->set_deleted($user2, message::DELETED);
+            $message->set_deleted($user2, message::NOT_DELETED);
+
+            $conditions = ['messageid' => $message->id, 'userid' => $user2->id];
+            $record = $DB->get_record('local_mail_message_users', $conditions, '*', MUST_EXIST);
+            self::assertEquals(message::NOT_DELETED, $record->deleted);
+            self::assertSame($recorded, $record->timedeleted > 0, $component);
+        }
+    }
 }

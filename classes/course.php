@@ -273,6 +273,9 @@ class course {
     /**
      * Returns the course groups visible by the user.
      *
+     * A group whose members only see their own membership is left out, unless the user can view
+     * hidden groups: searching in it would list nobody, or tell who else belongs to it.
+     *
      * @param user $user User.
      * @return string[] Array of group names, including "All groups", indexed by ID.
      */
@@ -292,9 +295,13 @@ class course {
             $userid = $user->id;
         }
 
+        $viewhidden = has_capability('moodle/course:viewhiddengroups', $this->get_context(), $user->id);
         $groups = groups_get_all_groups($this->id, $userid);
 
         foreach ($groups as $group) {
+            if ($group->visibility == GROUPS_VISIBILITY_OWN && !$viewhidden) {
+                continue;
+            }
             $result[$group->id] = $group->name;
         }
 

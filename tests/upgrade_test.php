@@ -423,4 +423,41 @@ final class upgrade_test extends test\testcase {
             'deleted' => 0,
         ]);
     }
+
+    public function test_upgrade_lets_go_of_mail_sent_by_deleted_accounts(): void {
+        global $DB;
+
+        $generator = self::getDataGenerator();
+        $course = new course($generator->create_course());
+        $users = [];
+        foreach (['gone', 'here', 'recipient'] as $name) {
+            $users[$name] = new user($generator->create_user());
+        }
+        $messages = [];
+        foreach (['gone', 'here', 'gone erased'] as $name) {
+            $sender = $users[explode(' ', $name)[0]];
+            $data = message_data::new($course, $sender);
+            $data->to = [$users['recipient']];
+            $data->subject = 'Subject';
+            $messages[$name] = message::create($data);
+            $messages[$name]->send(time());
+        }
+        $messages['gone erased']->set_deleted($users['gone'], message::DELETED_CONTENT);
+        // As accounts were left before their deletion let go of what they had sent.
+        $DB->set_field('user', 'deleted', 1, ['id' => $users['gone']->id]);
+
+        set_config('version', 2026102902, 'local_mail');
+        xmldb_local_mail_upgrade(2026102902);
+
+        $deleted = fn(string $name, int $userid): int => (int) $DB->get_field(
+            'local_mail_message_users',
+            'deleted',
+            ['messageid' => $messages[$name]->id, 'userid' => $userid],
+            MUST_EXIST
+        );
+        self::assertSame(message::DELETED_FOREVER, $deleted('gone', $users['gone']->id));
+        self::assertSame(message::DELETED_CONTENT, $deleted('gone erased', $users['gone']->id));
+        self::assertSame(message::NOT_DELETED, $deleted('here', $users['here']->id));
+        self::assertSame(message::NOT_DELETED, $deleted('gone', $users['recipient']->id));
+    }
 }

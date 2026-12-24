@@ -58,8 +58,10 @@ All settings are stored per plugin (`local_mail/<name>`) and are found under
   trash, `retentionupdatestrashdays` (default 90) and `retentiontrashdays`
   (default 0, keep) remove mail from the trash for good, and `retentionpurge`
   (default off) deletes the messages no participant holds any more, with their
-  attachments. The nightly *Apply the mail retention policy* task carries it
-  out; `cli/retention.php --dry-run` shows what it would do.
+  attachments. An update that the user starred, labelled, replied to or took
+  back out of the trash is never moved to it. The nightly *Apply the mail
+  retention policy* task carries the policy out, up to 30 minutes for each of
+  its four steps, and its log says when work was left for the next run; `cli/retention.php --dry-run` shows what it would do.
 
 ## Capabilities
 
@@ -97,23 +99,31 @@ The plugin keeps personal data in five tables:
 - `local_mail_message_users`, one row per participant of a message: the user,
   their role (sender, to, cc, bcc), whether they have read, starred or deleted
   it, its category (generated "Updates" or correspondence) and when they
-  deleted it.
+  deleted it, or took a generated message back out of the trash.
 - `local_mail_message_labels`, one row per label applied to a message.
 - `local_mail_message_refs`, the earlier messages a reply or forward refers to.
 - `local_mail_labels`, the labels each user created: owner, name and colour.
 
 Attachments are stored as files of the plugin (area `message` in the course
 context). Two user preferences are kept: `local_mail_mailsperpage` and
-`local_mail_markasread`.
+`local_mail_markasread`. The browser keeps the number of unread messages of the
+navbar in the session storage of the tab for a minute.
 
 Mail is kept until it is removed: a draft is deleted by its author; a sent
 message stays while any participant still holds it, and is deleted only by the
 retention policy (when `retentionpurge` is on) or with its course, when every
-table row and attachment of that course goes. Labels are kept until their owner
+table row and attachment of that course goes. Emptying a course without
+deleting it (a restore or an import that deletes its contents first) keeps the
+messages and loses their attachments, which Moodle deletes with every other
+file of the course. Restoring a backup with user data over the same course, with
+"Overwrite course configuration" set (Moodle does not read the mail of the
+backup otherwise), brings the attachments back and does not duplicate the
+messages; a message edited, sent or erased since the backup does not get its
+attachments back. Labels are kept until their owner
 deletes them. Deleting a user account removes their drafts, their labels and
 their place in every message they did not send (received mail and other users'
-drafts); the messages they sent stay for their recipients, signed by a deleted
-user. Uninstalling the plugin removes its tables, its files and both
+drafts); the messages they sent stay for as long as a recipient holds them,
+signed by a deleted user. Uninstalling the plugin removes its tables, its files and both
 preferences.
 
 All of it is covered by the Privacy API. A data request exports the user's

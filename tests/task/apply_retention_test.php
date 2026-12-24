@@ -22,6 +22,8 @@
 
 namespace local_mail\task;
 
+use local_mail\external;
+use local_mail\local\retention;
 use local_mail\course;
 use local_mail\label;
 use local_mail\message;
@@ -31,10 +33,9 @@ use local_mail\user;
 /**
  * Unit tests for the scheduled task that applies the retention policy.
  *
- * The one thing here with no test is the guard in apply() against a row changing
- * between being selected and being acted on. That race needs two requests and cannot be
- * reproduced in a single-threaded test; what is covered is that the state the guard
- * reads is the state the sweep depends on.
+ * A row that changes between being selected and being acted on is reproduced by calling
+ * apply() with a record read before the change. What no test covers is a change made while
+ * apply() itself runs, which needs two processes.
  *
  * @package    local_mail
  * @copyright  2026 Anderson Blaine
@@ -339,8 +340,206 @@ final class apply_retention_test extends \local_mail\test\testcase {
          * lets a message be removed at all, since that needs every participant to have
          * let go of it.
          */
-        self::assertEquals(2, $events[0]->other['counts'][\local_mail\local\retention::STAGE_TRASH_UPDATES]);
+        self::assertEquals(2, $events[0]->other['counts'][retention::STAGE_TRASH_UPDATES]);
         self::assertEquals(message::DELETED, $this->deleted_status($message));
         self::assertEquals(message::DELETED, message::get($message->id)->deleted($this->sender));
+    }
+
+    /**
+     * Runs one stage of the task over a selection and returns how many rows it acted on.
+     *
+     * @param apply_retention $task Task.
+     * @param retention $retention Selection.
+     * @param string $stage One of the retention STAGE_* constants.
+     * @return array Array with the number of rows and what the task logged.
+     */
+    private function run_stage(apply_retention $task, retention $retention, string $stage): array {
+        $name = $stage == retention::STAGE_PURGE ? 'run_purge' : 'run_stage';
+        $args = $stage == retention::STAGE_PURGE ? [$retention] : [$retention, $stage];
+
+        ob_start();
+        $done = (new \ReflectionMethod(apply_retention::class, $name))->invoke($task, ...$args);
+
+        return [$done, ob_get_clean()];
+    }
+
+    /**
+     * Returns a task that reads one row at a time and has no time for a second batch.
+     *
+     * @return apply_retention
+     */
+    private function hurried_task(): apply_retention {
+        return new class extends apply_retention {
+            /** Rows fetched per query. */
+            const BATCH = 1;
+
+            /** Seconds a stage may start new batches for. */
+            const STAGE_SECONDS = 0;
+        };
+    }
+
+    public function test_a_stage_out_of_time_says_that_rows_are_left(): void {
+        $this->send_old('mod_forum');
+        $this->send_old('mod_forum');
+        set_config('retentionenabled', '1', 'local_mail');
+        set_config('retentionupdatesdays', '30', 'local_mail');
+        $retention = new retention();
+        $stage = retention::STAGE_TRASH_UPDATES;
+        self::assertSame(4, $retention->count($stage));
+
+        for ($left = 3; $left >= 0; $left--) {
+            [$done, $log] = $this->run_stage($this->hurried_task(), $retention, $stage);
+
+            self::assertSame(1, $done);
+            self::assertSame($left, $retention->count($stage));
+            // The last run leaves nothing behind and does not say so.
+            self::assertSame($left > 0, str_contains($log, 'work left'), $log);
+        }
+    }
+
+    public function test_the_purge_out_of_time_says_that_messages_are_left(): void {
+        foreach ([$this->send_old(null), $this->send_old(null)] as $message) {
+            $message->set_deleted($this->sender, message::DELETED_FOREVER);
+            $message->set_deleted($this->recipient, message::DELETED_FOREVER);
+        }
+        set_config('retentionenabled', '1', 'local_mail');
+        set_config('retentionpurge', '1', 'local_mail');
+        $retention = new retention();
+
+        foreach ([1, 0] as $left) {
+            [$done, $log] = $this->run_stage($this->hurried_task(), $retention, retention::STAGE_PURGE);
+
+            self::assertSame(1, $done);
+            self::assertSame($left, $retention->count(retention::STAGE_PURGE));
+            self::assertSame($left > 0, str_contains($log, 'work left'), $log);
+        }
+    }
+
+    public function test_the_purge_walks_past_held_messages_once(): void {
+        global $DB;
+
+        $held = $this->send_old(null);
+        // A thread nobody holds, whose first message is freed only when the replies are gone.
+        $thread = [$this->send_old(null)];
+        foreach ([$this->recipient, $this->sender] as $user) {
+            $data = message_data::reply(end($thread), $user, false);
+            $data->subject = 'Re';
+            $data->time = time() - 400 * DAYSECS;
+            $reply = message::create($data);
+            $reply->send($data->time);
+            $thread[] = $reply;
+        }
+        $last = $this->send_old(null);
+        foreach ([...$thread, $last] as $message) {
+            $message->set_deleted($this->sender, message::DELETED_FOREVER);
+            $message->set_deleted($this->recipient, message::DELETED_FOREVER);
+        }
+        set_config('retentionenabled', '1', 'local_mail');
+        set_config('retentionpurge', '1', 'local_mail');
+        $retention = new class extends retention {
+            /** @var int[] Ids after which each batch of the walk was asked. */
+            public array $cursors = [];
+
+            #[\Override]
+            public function purgeable(int $afterid = 0, int $limit = 100, ?array $among = null): array {
+                if ($among === null) {
+                    $this->cursors[] = $afterid;
+                }
+                return parent::purgeable($afterid, $limit, $among);
+            }
+        };
+        $task = new class extends apply_retention {
+            /** Rows fetched per query. */
+            const BATCH = 1;
+        };
+
+        [$done] = $this->run_stage($task, $retention, retention::STAGE_PURGE);
+
+        // Everything went in one run, the thread included, and only what was held stays.
+        self::assertSame(4, $done);
+        self::assertEquals([$held->id], array_keys($DB->get_records('local_mail_messages')));
+        // No batch went back to the start, where the held messages would be tested again.
+        self::assertSame([0, end($thread)->id, $last->id], $retention->cursors);
+    }
+
+    public function test_an_update_taken_out_of_the_trash_stays_out(): void {
+        $restored = $this->send_old('mod_forum');
+        $untouched = $this->send_old('mod_forum');
+        $restored->set_deleted($this->recipient, message::DELETED);
+        self::setUser($this->recipient->id);
+
+        external::set_deleted($restored->id, message::NOT_DELETED);
+        self::setAdminUser();
+        $this->run_task(['retentionupdatesdays' => 30, 'retentionupdatestrashdays' => 0]);
+
+        self::assertEquals(message::NOT_DELETED, $this->deleted_status($restored));
+        self::assertEquals(message::DELETED, $this->deleted_status($untouched));
+
+        // Put in the trash again by its owner, it expires from there like any other.
+        $restored = message::get($restored->id);
+        $this->trash_long_ago($restored, 120);
+        $this->run_task(['retentionupdatesdays' => 0, 'retentionupdatestrashdays' => 90]);
+        self::assertEquals(message::DELETED_FOREVER, $this->deleted_status($restored));
+    }
+
+    public function test_a_message_saved_after_the_batch_was_read_is_kept(): void {
+        $label = label::create($this->recipient, 'Keep');
+        $reply = function (message $message): void {
+            message::create(message_data::reply($message, $this->recipient, false));
+        };
+        $saves = [
+            'starred' => fn(message $message) => $message->set_starred($this->recipient, true),
+            'labelled' => fn(message $message) => $message->set_labels($this->recipient, [$label]),
+            'answered' => $reply,
+            'restored' => fn(message $message) => $message->set_deleted($this->recipient, message::NOT_DELETED),
+            // The control.
+            'untouched' => fn(message $message) => null,
+        ];
+        set_config('retentionenabled', '1', 'local_mail');
+        set_config('retentionupdatestrashdays', '90', 'local_mail');
+        set_config('retentiontrashdays', '90', 'local_mail');
+
+        $apply = new \ReflectionMethod(apply_retention::class, 'apply');
+        foreach ($saves as $name => $save) {
+            $message = $this->send_old('mod_forum');
+            $this->trash_long_ago($message, 120);
+            $retention = new retention();
+            $records = array_filter(
+                $retention->batch(retention::STAGE_EXPIRE_UPDATES),
+                fn($record) => $record->messageid == $message->id,
+            );
+            self::assertCount(1, $records, $name);
+
+            $save($message);
+            $done = $apply->invoke(new apply_retention(), $retention, retention::STAGE_EXPIRE_UPDATES, reset($records));
+
+            self::assertSame($name == 'untouched', $done, $name);
+            self::assertSame($name == 'untouched', $this->deleted_status($message) == message::DELETED_FOREVER, $name);
+        }
+
+        // Other mail in the trash expires even with a star: its owner put it there.
+        $message = $this->send_old(null);
+        $this->trash_long_ago($message, 120);
+        $records = $retention->batch(retention::STAGE_EXPIRE_TRASH);
+        $message->set_starred($this->recipient, true);
+        self::assertTrue($apply->invoke(new apply_retention(), $retention, retention::STAGE_EXPIRE_TRASH, reset($records)));
+    }
+
+    public function test_mail_of_a_deleted_sender_is_purged_once_its_recipient_lets_go(): void {
+        global $DB;
+
+        $gone = $this->send_old_with_attachment();
+        $held = $this->send_old_with_attachment();
+        delete_user($DB->get_record('user', ['id' => $this->sender->id]));
+        $gone = message::get($gone->id);
+        $gone->set_deleted($this->recipient, message::DELETED_FOREVER);
+
+        $this->run_task(['retentionpurge' => 1]);
+
+        self::assertFalse($DB->record_exists('local_mail_messages', ['id' => $gone->id]));
+        self::assert_attachments([], $gone);
+        // The control: the recipient still holds the other one.
+        self::assertEquals('Subject', message::get($held->id)->subject);
+        self::assert_attachments(['file.txt' => 'File'], $held);
     }
 }
