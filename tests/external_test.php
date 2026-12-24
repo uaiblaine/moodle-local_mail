@@ -2475,6 +2475,39 @@ final class external_test extends test\testcase {
         self::assertFalse($recipients[$u['studentb']->id]['isvalid']);
     }
 
+    public function test_get_message_searches_no_users_for_a_draft_without_recipients(): void {
+        global $DB;
+
+        ['course' => $course, 'users' => $u] = self::generate_groups_data();
+        self::setUser($u['studenta1']->id);
+        $data = message_data::new($course, $u['studenta1']);
+        $empty = message::create($data);
+        $data->to = [$u['tutora']];
+        $addressed = message::create($data);
+
+        // The searches of users among the queries that reading a draft runs.
+        $searches = function (message $draft) use ($DB): array {
+            ob_start();
+            $DB->set_debug(true);
+            try {
+                $result = external::get_message($draft->id);
+            } finally {
+                $DB->set_debug(false);
+                $output = ob_get_clean();
+            }
+            return [$result['recipients'], substr_count($output, 'WHERE id IN (SELECT DISTINCT u.id FROM ')];
+        };
+
+        // An empty list of IDs means everybody the author may mail, to a search.
+        self::assertSame([[], 0], $searches($empty));
+
+        // The control: a draft with a recipient searches for them.
+        [$recipients, $count] = $searches($addressed);
+        self::assertEquals([$u['tutora']->id], array_column($recipients, 'id'));
+        self::assertTrue($recipients[0]['isvalid']);
+        self::assertGreaterThan(0, $count);
+    }
+
     public function test_send_message(): void {
         $renderer = \local_mail\output\renderer::get_instance();
 
@@ -2657,6 +2690,8 @@ final class external_test extends test\testcase {
     }
 
     public function test_search_users_without_a_group(): void {
+        global $DB;
+
         ['course' => $course, 'groups' => $groups, 'users' => $u] = self::generate_groups_data();
         $names = fn(array $result): array => array_column($result, 'id');
 
@@ -2664,7 +2699,9 @@ final class external_test extends test\testcase {
         self::setUser($u['studentnone']->id);
         self::assertSame([], external::get_groups($course->id));
         self::assertEquals([$u['teacher']->id], $names(external::search_users(['courseid' => $course->id])));
-        self::assertSame([], external::search_users(['courseid' => $course->id, 'fullname' => $u['studentb']->lastname]));
+        // A name of their own: the generator draws names, and may draw the teacher's again.
+        $DB->set_field('user', 'lastname', 'Unreachable', ['id' => $u['studentb']->id]);
+        self::assertSame([], external::search_users(['courseid' => $course->id, 'fullname' => 'Unreachable']));
 
         // A group that is not theirs is still refused.
         try {

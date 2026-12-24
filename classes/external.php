@@ -1067,9 +1067,13 @@ class external extends external_api {
 
         $recipients = $message->recipients();
 
-        $search = new user_search($user, $course);
-        $search->include = array_column($recipients, 'id');
-        $validrecipients = $search->get();
+        $validrecipients = [];
+        if ($recipients) {
+            // To a search, an empty list of IDs is no filter: it would load everybody the user may mail.
+            $search = new user_search($user, $course);
+            $search->include = array_column($recipients, 'id');
+            $validrecipients = $search->get();
+        }
 
         $nameablerecipients = [];
         if ($message->draft) {
