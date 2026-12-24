@@ -570,6 +570,8 @@ final class backup_test extends test\testcase {
             $messages['kept']->set_unread($user2, false);
             $messages['erased']->set_deleted($user1, message::DELETED_CONTENT);
             message::purge([$messages['purged']->id]);
+            // The draft of the reply took the label of the message it answers.
+            self::assert_record_count(2, 'message_labels', ['courseid' => $course->id]);
 
             self::restore_course($backupid, true, $course->id, $target);
 
@@ -577,7 +579,7 @@ final class backup_test extends test\testcase {
             $records = $DB->get_records('local_mail_messages', ['courseid' => $course->id], 'id');
             self::assertCount(4, $records, $target);
             self::assert_record_count(8, 'message_users', ['courseid' => $course->id]);
-            self::assert_record_count(1, 'message_labels', ['courseid' => $course->id]);
+            self::assert_record_count(2, 'message_labels', ['courseid' => $course->id]);
             self::assert_record_count(1, 'message_refs', ['messageid' => $reply->id]);
 
             // The one still there keeps its state and has its attachment.
